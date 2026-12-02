@@ -1,0 +1,8 @@
+{
+  "name": "multipost-desktop",
+  "private": true,
+  "main": "main.cjs",
+  "dependencies": {
+    "electron": "45.6.0"
+  }
+}

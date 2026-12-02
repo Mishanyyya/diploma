@@ -93,6 +93,18 @@ impl Store {
         Ok(connection)
     }
 
+    pub fn backup(&self) -> Result<PathBuf> {
+        let directory = self.0.with_extension("backups");
+        std::fs::create_dir_all(&directory)?;
+        let path = directory.join(format!("{}-{}.sqlite3",now(),uuid::Uuid::new_v4()));
+        self.db()?.execute("VACUUM INTO ?",[path.to_string_lossy().as_ref()])?;
+        Ok(path)
+    }
+
+    pub fn unread_inbox(&self,address:&str) -> Result<i64> {
+        Ok(self.db()?.query_row("SELECT COUNT(*) FROM messages WHERE address=? AND folder='INBOX' AND json_extract(header,'$.unread')=1",[address],|r|r.get(0))?)
+    }
+
     pub fn accounts(&self) -> Result<BTreeMap<String, String>> {
         let db = self.db()?;
         let mut statement = db.prepare("SELECT address,provider FROM accounts ORDER BY address")?;
@@ -108,6 +120,10 @@ impl Store {
         folders: &[Value],
         auth: &str,
     ) -> Result<()> {
+        self.account_config(address, provider, folders, &json!(auth))
+    }
+
+    pub fn account_config(&self, address: &str, provider: &str, folders: &[Value], auth: &Value) -> Result<()> {
         let mut db = self.db()?;
         let tx = db.transaction()?;
         tx.execute(
@@ -120,8 +136,39 @@ impl Store {
         )?;
         tx.execute(
             "INSERT OR REPLACE INTO settings VALUES (?,?)",
-            params![format!("auth:{address}"), json!(auth).to_string()],
+            params![format!("auth:{address}"), auth.to_string()],
         )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn remove_account(&self, address: &str) -> Result<()> {
+        let mut db = self.db()?;
+        let tx = db.transaction()?;
+        tx.execute("DELETE FROM accounts WHERE address=?", [address])?;
+        tx.execute("DELETE FROM folders WHERE address=?", [address])?;
+        tx.execute("DELETE FROM messages WHERE address=?", [address])?;
+        tx.execute("DELETE FROM tags WHERE address=?", [address])?;
+        tx.execute("DELETE FROM dismissed WHERE address=?", [address])?;
+        tx.execute(
+            "DELETE FROM settings WHERE name=?",
+            [format!("auth:{address}")],
+        )?;
+        let pins = tx
+            .query_row(
+                "SELECT value FROM settings WHERE name='pinned'",
+                [],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?;
+        if let Some(raw) = pins {
+            let mut pins: Vec<Value> = serde_json::from_str(&raw)?;
+            pins.retain(|pin| text(pin, "address") != address);
+            tx.execute(
+                "UPDATE settings SET value=? WHERE name='pinned'",
+                [json!(pins).to_string()],
+            )?;
+        }
         tx.commit()?;
         Ok(())
     }
@@ -163,6 +210,12 @@ impl Store {
             "INSERT OR REPLACE INTO settings VALUES (?,?)",
             params![name, value.to_string()],
         )?;
+        Ok(())
+    }
+
+    pub fn reserve_send(&self, draft: uuid::Uuid) -> Result<()> {
+        let changed = self.db()?.execute("INSERT OR IGNORE INTO settings(name,value) VALUES(?, 'true')",[format!("send-attempt:{draft}")])?;
+        anyhow::ensure!(changed == 1,"Отправка уже предпринималась. Проверьте папку «Отправленные» перед созданием нового письма.");
         Ok(())
     }
 

@@ -4,7 +4,7 @@ use std::{
     time::Duration,
 };
 
-use anyhow::{Context, Result, anyhow, ensure};
+use anyhow::{Context, Result, anyhow, ensure, bail};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use imap::{
     Authenticator, Session,
@@ -33,6 +33,7 @@ struct MimePart {
     charset: String,
     encoding: &'static str,
     attachment: Option<String>,
+    cid: Option<String>,
 }
 
 fn parameter<'a>(values: &'a BodyParams<'a>, name: &str) -> Option<&'a str> {
@@ -67,9 +68,10 @@ fn mime_parts(layout: &BodyStructure<'_>, path: Vec<u32>, output: &mut Vec<MimeP
         .disposition
         .as_ref()
         .is_some_and(|disposition| disposition.ty.eq_ignore_ascii_case("attachment"));
-    let attachment = filename
-        .map(str::to_owned)
-        .or_else(|| attached.then(|| "Вложение".into()));
+    let attachment = filename.map(str::to_owned).or_else(|| {
+        (attached || other.id.is_some() && common.ty.ty.eq_ignore_ascii_case("image"))
+            .then(|| format!("Изображение.{}", common.ty.subtype.to_ascii_lowercase()))
+    });
     let encoding = match other.transfer_encoding {
         ContentEncoding::Base64 => "base64",
         ContentEncoding::QuotedPrintable => "quoted-printable",
@@ -92,6 +94,7 @@ fn mime_parts(layout: &BodyStructure<'_>, path: Vec<u32>, output: &mut Vec<MimeP
         charset,
         encoding,
         attachment,
+        cid: other.id.map(|value| value.replace(['\r', '\n'], "")),
     });
 }
 
@@ -183,9 +186,9 @@ fn name_for_flag(flag: &NameAttribute<'_>) -> String {
     }
 }
 
-fn connect_tcp(host: &str) -> Result<TcpStream> {
+fn connect_tcp(host: &str, port: u16) -> Result<TcpStream> {
     let mut last = None;
-    for address in (host, 993).to_socket_addrs()?.take(4) {
+    for address in (host, port).to_socket_addrs()?.take(4) {
         match TcpStream::connect_timeout(&address, TIMEOUT) {
             Ok(stream) => {
                 stream.set_read_timeout(Some(TIMEOUT))?;
@@ -215,7 +218,18 @@ impl Authenticator for Xoauth {
     }
 }
 
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+pub struct Servers {
+    imap: String,
+    smtp: String,
+    imap_port: u16,
+    smtp_port: u16,
+    starttls: bool,
+}
+
+pub const CUSTOM: &str = "Другой сервис";
 pub struct MailClient {
+    servers: Option<Servers>,
     pub address: String,
     pub name: String,
     secret: String,
@@ -226,6 +240,7 @@ impl MailClient {
     pub fn new(name: &str, address: &str, secret: String, bearer: bool) -> Result<Self> {
         ensure!(PROVIDERS.contains(&name), "Выберите почтовый сервис.");
         Ok(Self {
+            servers: None,
             name: name.into(),
             address: address.into(),
             secret,
@@ -233,7 +248,19 @@ impl MailClient {
         })
     }
 
-    fn hosts(&self) -> (&'static str, &'static str) {
+    pub fn custom(address: &str, secret: String, config: &Value) -> Result<Self> {
+        let servers: Servers = serde_json::from_value(config.clone()).context("Проверьте адреса и порты серверов.")?;
+        for host in [&servers.imap, &servers.smtp] {
+            ensure!(!host.is_empty() && host.len() <= 253 && host.split('.').all(|label|
+                !label.is_empty() && label.len() <= 63 && !label.starts_with('-') && !label.ends_with('-') &&
+                label.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-')), "Введите имя сервера без протокола и пути.");
+        }
+        ensure!(servers.imap_port != 0 && servers.smtp_port != 0, "Порт должен быть от 1 до 65535.");
+        Ok(Self { address:address.into(), name:CUSTOM.into(), secret, bearer:false, servers:Some(servers) })
+    }
+
+    fn hosts(&self) -> (&str, &str) {
+        if let Some(s) = &self.servers { return (&s.imap, &s.smtp); }
         match self.name.as_str() {
             "Mail.ru" => ("imap.mail.ru", "smtp.mail.ru"),
             "Яндекс.Почта" if self.bearer => ("imap.yandex.com", "smtp.yandex.com"),
@@ -245,7 +272,7 @@ impl MailClient {
     fn imap(&self) -> Result<Imap> {
         let (host, _) = self.hosts();
         let stream = TlsConnector::new()?
-            .connect(host, connect_tcp(host)?)
+            .connect(host, connect_tcp(host, self.servers.as_ref().map_or(993, |s| s.imap_port))?)
             .map_err(|_| anyhow!("Не удалось установить TLS с {host}."))?;
         let mut client = imap::Client::new(stream);
         client.read_greeting()?;
@@ -283,7 +310,10 @@ impl MailClient {
         } else {
             vec![Mechanism::Plain, Mechanism::Login]
         };
-        Ok(SmtpTransport::relay(host)?
+        let transport = if self.servers.as_ref().is_some_and(|s| s.starttls) {
+            SmtpTransport::starttls_relay(host)?
+        } else { SmtpTransport::relay(host)? };
+        Ok(transport.port(self.servers.as_ref().map_or(465, |s| s.smtp_port))
             .timeout(Some(TIMEOUT))
             .authentication(mechanisms)
             .credentials(Credentials::new(self.address.clone(), self.secret.clone()))
@@ -391,6 +421,7 @@ impl MailClient {
                 "date":date,"subject":subject,"sender":headers.get_first_value("From").unwrap_or_default(),
                 "recipient":headers.get_first_value("To").unwrap_or_default(),
                 "message_id":headers.get_first_value("Message-ID").unwrap_or_default(),
+                "thread":headers.get_first_value("References").or_else(||headers.get_first_value("In-Reply-To")).unwrap_or_default().split_whitespace().next().unwrap_or(""),
                 "unread":!record.flags().contains(&Flag::Seen),
                 "attachment":descriptors.iter().any(|part|part.attachment.is_some())}));
         }
@@ -453,11 +484,14 @@ impl MailClient {
             if let (Some(layout), Some(headers)) = (message.bodystructure(), message.header()) {
                 let mut descriptors = Vec::new();
                 mime_parts(layout, Vec::new(), &mut descriptors);
-                let text_part = ["text/plain", "text/html"].iter().find_map(|media| {
-                    descriptors
-                        .iter()
-                        .find(|part| part.media == *media && part.attachment.is_none())
-                });
+                let text_parts: Vec<_> = ["text/plain", "text/html"]
+                    .iter()
+                    .filter_map(|media| {
+                        descriptors
+                            .iter()
+                            .find(|part| part.media == *media && part.attachment.is_none())
+                    })
+                    .collect();
                 let mut preview = Vec::new();
                 if let Ok((headers, _)) = mailparse::parse_headers(headers) {
                     for header in headers.iter().filter(|header| {
@@ -471,8 +505,8 @@ impl MailClient {
                     }
                 }
                 let boundary = uuid::Uuid::new_v4().simple().to_string();
-                preview.extend_from_slice(format!("MIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=\"{boundary}\"\r\n\r\n").as_bytes());
-                if let Some(part) = text_part {
+                preview.extend_from_slice(format!("X-Multipost-Preview: 2\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=\"{boundary}\"\r\n\r\n").as_bytes());
+                for part in text_parts {
                     let body = fetch_part(&mut session, &uid, part.path.clone())?;
                     preview.extend_from_slice(format!("--{boundary}\r\nContent-Type: {}; charset={}\r\nContent-Transfer-Encoding: {}\r\n\r\n",
                                                       part.media,part.charset,part.encoding).as_bytes());
@@ -482,18 +516,22 @@ impl MailClient {
                 for part in descriptors.iter().filter(|part| part.attachment.is_some()) {
                     let name = encode_parameter(part.attachment.as_deref().unwrap_or("attachment"));
                     preview.extend_from_slice(format!(
-                        "--{boundary}\r\nContent-Type: application/octet-stream\r\nContent-Disposition: attachment; filename*=UTF-8''{name}\r\nX-Multipost-Part: {}\r\nX-Multipost-Encoding: {}\r\n\r\n\r\n",
-                        part_number(&part.path),part.encoding).as_bytes());
+                        "--{boundary}\r\nContent-Type: {}\r\nContent-ID: {}\r\nContent-Disposition: attachment; filename*=UTF-8''{name}\r\nX-Multipost-Part: {}\r\nX-Multipost-Encoding: {}\r\n\r\n\r\n",
+                        part.media,part.cid.as_deref().unwrap_or(""),part_number(&part.path),part.encoding).as_bytes());
                 }
                 preview.extend_from_slice(format!("--{boundary}--\r\n").as_bytes());
                 return Ok(preview);
             }
         }
         let data = session.uid_fetch(&uid, "(BODY.PEEK[])")?;
-        Ok(data
-            .iter()
-            .find_map(|message| message.body().map(<[u8]>::to_vec))
-            .context("Письмо больше недоступно.")?)
+        let mut complete = b"X-Multipost-Preview: 2\r\n".to_vec();
+        complete.extend_from_slice(
+            data.iter()
+                .find_map(|message| message.body().map(<[u8]>::to_vec))
+                .context("Письмо больше недоступно.")?
+                .as_slice(),
+        );
+        Ok(complete)
     }
 
     pub fn attachment(&self, item: &Value, number: &str, encoding: &str) -> Result<Vec<u8>> {
@@ -605,6 +643,15 @@ pub fn outgoing(address: &str, draft: &Value, files: Vec<(String, Vec<u8>)>) -> 
         let reply = text(draft, "reply_to").to_owned();
         message = message.in_reply_to(reply.clone()).references(reply);
     }
+    for field in ["cc","bcc"] {
+        let value = text(draft,field).trim();
+        if value.is_empty() { continue; }
+        for entry in mailparse::addrparse(value)?.iter() {
+            let mailparse::MailAddr::Single(person) = entry else { bail!("Укажите отдельные адреса в поле копии."); };
+            let mailbox = lettre::message::Mailbox::new(person.display_name.clone(),person.addr.parse()?);
+            message = if field == "cc" {message.cc(mailbox)} else {message.bcc(mailbox)};
+        }
+    }
     let body = text(draft, "body").to_owned();
     if files.is_empty() {
         return Ok(message.header(header::ContentType::TEXT_PLAIN).body(body)?);
@@ -626,7 +673,10 @@ pub fn parts<'a>(mail: &'a ParsedMail<'a>) -> Vec<(String, &'a ParsedMail<'a>)> 
             .params
             .get("filename")
             .or_else(|| mail.ctype.params.get("name"));
-        if name.is_some() || disposition.disposition == DispositionType::Attachment {
+        if name.is_some()
+            || disposition.disposition == DispositionType::Attachment
+            || mail.ctype.mimetype.starts_with("image/")
+        {
             output.push((
                 name.cloned()
                     .unwrap_or_else(|| format!("Вложение {}", output.len() + 1)),
@@ -641,6 +691,24 @@ pub fn parts<'a>(mail: &'a ParsedMail<'a>) -> Vec<(String, &'a ParsedMail<'a>)> 
     let mut output = Vec::new();
     walk(mail, &mut output);
     output
+}
+
+pub fn html(mail: &ParsedMail<'_>) -> Result<Option<String>> {
+    let disposition = mail.get_content_disposition();
+    if disposition.disposition == DispositionType::Attachment
+        || disposition.params.contains_key("filename")
+    {
+        return Ok(None);
+    }
+    if mail.ctype.mimetype == "text/html" {
+        return Ok(Some(mail.get_body()?));
+    }
+    for part in &mail.subparts {
+        if let Some(html) = html(part)? {
+            return Ok(Some(html));
+        }
+    }
+    Ok(None)
 }
 
 pub fn plain(raw: &[u8]) -> Result<String> {

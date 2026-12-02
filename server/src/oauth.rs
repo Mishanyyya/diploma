@@ -35,7 +35,14 @@ struct Job {
     cancel: Arc<AtomicBool>,
 }
 
+#[derive(Clone, serde::Deserialize)]
+struct GoogleClient {
+    client_id: String,
+    client_secret: String,
+}
+
 pub struct OAuth {
+    google: Option<GoogleClient>,
     client_id: Option<String>,
     jobs: Arc<Mutex<HashMap<String, Job>>>,
     refresh_lock: Mutex<()>,
@@ -53,27 +60,38 @@ fn agent() -> Result<ureq::Agent> {
         .build())
 }
 
-fn token(id: &str, parameters: &[(&str, &str)]) -> Result<Value> {
+fn token(id: &str, google: Option<&GoogleClient>, parameters: &[(&str, &str)]) -> Result<Value> {
     let mut form = vec![("client_id", id)];
     form.extend_from_slice(parameters);
-    let response = agent()?.post(TOKEN).send_form(&form).map_err(|_| {
-        anyhow!("Яндекс отклонил запрос токена. Проверьте регистрацию и разрешения приложения.")
+    if let Some(client) = google {
+        form.push(("client_secret", &client.client_secret));
+    }
+    let endpoint = if google.is_some() {
+        "https://oauth2.googleapis.com/token"
+    } else {
+        TOKEN
+    };
+    let response = agent()?.post(endpoint).send_form(&form).map_err(|_| {
+        anyhow!("Провайдер отклонил запрос токена. Проверьте регистрацию и разрешения приложения.")
     })?;
     let mut data: Value = response.into_json()?;
     let lifetime = data["expires_in"]
         .as_i64()
         .filter(|value| *value > 0)
-        .context("Яндекс не вернул срок действия доступа.")?;
+        .context("Провайдер не вернул срок действия доступа.")?;
     ensure!(
         !text(&data, "access_token").is_empty(),
-        "Яндекс не вернул токен доступа."
+        "Провайдер не вернул токен доступа."
     );
+    if let Some(fields) = data.as_object_mut() {
+        fields.retain(|key, _| matches!(key.as_str(), "access_token" | "refresh_token"));
+    }
     data["expires_at"] = json!(now() + lifetime);
     data["client_id"] = json!(id);
     Ok(data)
 }
 
-fn callback(stream: &mut TcpStream, nonce: &str) -> Result<Option<String>> {
+fn callback(stream: &mut TcpStream, nonce: &str, route: &str) -> Result<Option<String>> {
     stream.set_read_timeout(Some(Duration::from_secs(2)))?;
     let mut incoming = String::new();
     {
@@ -85,7 +103,7 @@ fn callback(stream: &mut TcpStream, nonce: &str) -> Result<Option<String>> {
     let path = incoming.split_whitespace().nth(1).unwrap_or_default();
     let result = Url::parse(&format!("http://127.0.0.1{path}"))
         .ok()
-        .filter(|uri| uri.path() == "/oauth/yandex");
+        .filter(|uri| uri.path() == route);
     let Some(callback) = result else {
         respond(stream, "404 Not Found", "Эта страница не используется.")?;
         return Ok(None);
@@ -108,7 +126,7 @@ fn callback(stream: &mut TcpStream, nonce: &str) -> Result<Option<String>> {
         Ok(Some(code.into()))
     } else {
         respond(stream, "200 OK", "Вход отменён. Вернитесь в «Мультипочту».")?;
-        bail!("Вход через Яндекс отменён.")
+        bail!("Вход через браузер отменён.")
     }
 }
 
@@ -140,7 +158,24 @@ impl OAuth {
                         .bytes()
                         .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
             });
+        let google = std::env::var_os("MULTIPOST_GOOGLE_CLIENT_FILE")
+            .map(std::path::PathBuf::from)
+            .or_else(|| {
+                std::env::current_exe()
+                    .ok()
+                    .and_then(|exe| exe.parent().map(|dir| dir.join("google-oauth.json")))
+            })
+            .and_then(|path| std::fs::read_to_string(path).ok())
+            .and_then(|raw| serde_json::from_str::<Value>(raw.trim_start_matches('\u{feff}')).ok())
+            .and_then(|config| {
+                serde_json::from_value::<GoogleClient>(config["installed"].clone()).ok()
+            })
+            .filter(|client| {
+                client.client_id.ends_with(".apps.googleusercontent.com")
+                    && !client.client_secret.is_empty()
+            });
         Self {
+            google,
             client_id,
             jobs: Arc::new(Mutex::new(HashMap::new())),
             refresh_lock: Mutex::new(()),
@@ -149,6 +184,10 @@ impl OAuth {
 
     pub fn available(&self) -> bool {
         self.client_id.is_some()
+    }
+
+    pub fn google_available(&self) -> bool {
+        self.google.is_some()
     }
 
     pub fn access(&self, address: &str) -> Result<String> {
@@ -164,49 +203,98 @@ impl OAuth {
         {
             return Ok(text(&old, "access_token").into());
         }
-        let client_id = self
-            .client_id
-            .as_deref()
-            .context("Настройте Client ID Яндекса и повторите вход.")?;
+        let google = if old["provider"] == "Gmail" {
+            Some(
+                self.google
+                    .as_ref()
+                    .context("Добавьте настройки OAuth Google и повторите вход.")?,
+            )
+        } else {
+            None
+        };
+        let client_id = google
+            .map(|client| client.client_id.as_str())
+            .or(self.client_id.as_deref())
+            .context("Настройте OAuth и повторите вход.")?;
         let refresh = text(&old, "refresh_token");
         ensure!(
             !refresh.is_empty() && text(&old, "client_id") == client_id,
-            "Повторите вход в Яндекс через браузер."
+            "Повторите вход через браузер."
         );
         let mut new = token(
             client_id,
+            google,
             &[("grant_type", "refresh_token"), ("refresh_token", refresh)],
         )
-        .context("Повторите вход в Яндекс через браузер.")?;
+        .context("Повторите вход через браузер.")?;
         if text(&new, "refresh_token").is_empty() {
             new["refresh_token"] = json!(refresh);
         }
+        new["provider"] = old["provider"].clone();
         credentials::set(SERVICE, address, &new.to_string())?;
         Ok(text(&new, "access_token").into())
     }
 
-    pub fn start(&self, store: Store, hint: &str) -> Result<Value> {
-        let client_id = self
-            .client_id
-            .clone()
+    pub fn start(&self, store: Store, hint: &str, provider: &str) -> Result<Value> {
+        let google = if provider == "Gmail" {
+            Some(
+                self.google
+                    .clone()
+                    .context("Добавьте настройки OAuth Google из проекта Google Cloud.")?,
+            )
+        } else {
+            None
+        };
+        let client_id = google
+            .as_ref()
+            .map(|client| client.client_id.clone())
+            .or_else(|| self.client_id.clone())
             .context("Добавьте Client ID для входа через Яндекс.")?;
-        let listener =
-            TcpListener::bind(("127.0.0.1", 8765)).context("Порт входа через Яндекс занят.")?;
+        let route = if google.is_some() {
+            "/oauth/google"
+        } else {
+            "/oauth/yandex"
+        };
+        let listener = TcpListener::bind(("127.0.0.1", if google.is_some() { 0 } else { 8765 }))
+            .context("Не удалось открыть локальный порт входа.")?;
+        let redirect = if google.is_some() {
+            format!("http://127.0.0.1:{}{route}", listener.local_addr()?.port())
+        } else {
+            CALLBACK.to_owned()
+        };
         listener.set_nonblocking(true)?;
         let nonce = id_string();
         let verifier = format!("{}{}", id_string(), id_string());
         let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
-        let mut auth = Url::parse(AUTHORIZE)?;
+        let mut auth = Url::parse(if google.is_some() {
+            "https://accounts.google.com/o/oauth2/v2/auth"
+        } else {
+            AUTHORIZE
+        })?;
         auth.query_pairs_mut().extend_pairs([
             ("response_type", "code"),
             ("client_id", &client_id),
-            ("redirect_uri", CALLBACK),
-            ("scope", "mail:imap_full mail:smtp login:email"),
+            ("redirect_uri", &redirect),
+            (
+                "scope",
+                if google.is_some() {
+                    "openid email https://mail.google.com/"
+                } else {
+                    "mail:imap_full mail:smtp login:email"
+                },
+            ),
             ("state", &nonce),
             ("code_challenge", &challenge),
             ("code_challenge_method", "S256"),
-            ("force_confirm", "yes"),
         ]);
+        if google.is_some() {
+            auth.query_pairs_mut().extend_pairs([
+                ("access_type", "offline"),
+                ("prompt", "consent select_account"),
+            ]);
+        } else {
+            auth.query_pairs_mut().append_pair("force_confirm", "yes");
+        }
         if !hint.is_empty() {
             auth.query_pairs_mut().append_pair("login_hint", hint);
         }
@@ -235,11 +323,11 @@ impl OAuth {
                     ensure!(!cancellation.load(Ordering::Relaxed), "Вход отменён.");
                     ensure!(
                         Instant::now() < deadline,
-                        "Время ожидания входа через Яндекс истекло."
+                        "Время ожидания входа через браузер истекло."
                     );
                     match listener.accept() {
                         Ok((mut stream, _)) => {
-                            if let Some(code) = callback(&mut stream, &nonce)? {
+                            if let Some(code) = callback(&mut stream, &nonce, route)? {
                                 break code;
                             }
                         }
@@ -249,30 +337,54 @@ impl OAuth {
                         Err(error) => return Err(error.into()),
                     }
                 };
-                let credentials = token(
-                    &client_id,
-                    &[
-                        ("grant_type", "authorization_code"),
-                        ("code", &code),
-                        ("code_verifier", &verifier),
-                    ],
-                )?;
+                let mut params = vec![
+                    ("grant_type", "authorization_code"),
+                    ("code", code.as_str()),
+                    ("code_verifier", verifier.as_str()),
+                ];
+                if google.is_some() {
+                    params.push(("redirect_uri", &redirect));
+                }
+                let mut credentials = token(&client_id, google.as_ref(), &params)?;
                 let access = text(&credentials, "access_token");
+                let (provider, profile_url, auth_scheme, email_key) = if google.is_some() {
+                    (
+                        "Gmail",
+                        "https://openidconnect.googleapis.com/v1/userinfo",
+                        "Bearer",
+                        "email",
+                    )
+                } else {
+                    (
+                        "Яндекс.Почта",
+                        "https://login.yandex.ru/info?format=json",
+                        "OAuth",
+                        "default_email",
+                    )
+                };
                 let profile: Value = agent()?
-                    .get("https://login.yandex.ru/info?format=json")
-                    .set("Authorization", &format!("OAuth {access}"))
+                    .get(profile_url)
+                    .set("Authorization", &format!("{auth_scheme} {access}"))
                     .call()?
                     .into_json()?;
-                let address = text(&profile, "default_email").to_lowercase();
+                ensure!(
+                    google.is_none() || profile["email_verified"] == true,
+                    "Google не подтвердил адрес почты."
+                );
+                let address = text(&profile, email_key).to_lowercase();
                 ensure!(
                     address.matches('@').count() == 1 && !address.chars().any(char::is_whitespace),
-                    "Яндекс не передал адрес почты."
+                    "Провайдер не передал адрес почты."
                 );
-                let folders =
-                    MailClient::new("Яндекс.Почта", &address, access.into(), true)?.verify()?;
+                ensure!(
+                    google.is_none() || !text(&credentials, "refresh_token").is_empty(),
+                    "Google не выдал постоянный доступ. Повторите вход."
+                );
+                let folders = MailClient::new(provider, &address, access.into(), true)?.verify()?;
                 ensure!(!cancellation.load(Ordering::Relaxed), "Вход отменён.");
+                credentials["provider"] = json!(provider);
                 credentials::set(SERVICE, &address, &credentials.to_string())?;
-                store.account(&address, "Яндекс.Почта", &folders, "oauth")?;
+                store.account(&address, provider, &folders, "oauth")?;
                 Ok(address)
             };
             let result = run();

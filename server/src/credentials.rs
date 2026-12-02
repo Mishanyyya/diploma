@@ -9,7 +9,8 @@ mod platform {
 
     use anyhow::{Result, ensure};
     use windows_sys::Win32::Security::Credentials::{
-        CRED_PERSIST_LOCAL_MACHINE, CRED_TYPE_GENERIC, CREDENTIALW, CredFree, CredReadW, CredWriteW,
+        CRED_PERSIST_LOCAL_MACHINE, CRED_TYPE_GENERIC, CREDENTIALW, CredDeleteW, CredFree,
+        CredReadW, CredWriteW,
     };
 
     fn wide(value: &str) -> Vec<u16> {
@@ -44,7 +45,9 @@ mod platform {
                         record.CredentialBlobSize as usize,
                     )
                 };
-                if bytes.len() % 2 == 0 {
+                if let Some(bytes) = bytes.strip_prefix(b"MP\x01") {
+                    std::str::from_utf8(bytes).ok().map(str::to_owned)
+                } else if bytes.len() % 2 == 0 {
                     let units: Vec<_> = bytes
                         .chunks_exact(2)
                         .map(|value| u16::from_le_bytes([value[0], value[1]]))
@@ -68,10 +71,29 @@ mod platform {
         read(&format!("{account}@{service}"), account).or_else(|| read(service, account))
     }
 
+    pub fn remove(service: &str, account: &str) -> Result<()> {
+        use windows_sys::Win32::Foundation::{ERROR_NOT_FOUND, GetLastError};
+        let compound = format!("{account}@{service}");
+        let legacy = read(service, account).is_some();
+        for target in [Some(compound.as_str()), legacy.then_some(service)]
+            .into_iter()
+            .flatten()
+        {
+            if unsafe { CredDeleteW(wide(target).as_ptr(), CRED_TYPE_GENERIC, 0) } == 0 {
+                ensure!(
+                    unsafe { GetLastError() } == ERROR_NOT_FOUND,
+                    "Не удалось удалить доступ из хранилища Windows."
+                );
+            }
+        }
+        Ok(())
+    }
+
     pub fn set(service: &str, account: &str, value: &str) -> Result<()> {
         let mut target = wide(&format!("{account}@{service}"));
         let mut user = wide(account);
-        let mut secret: Vec<u8> = value.encode_utf16().flat_map(u16::to_le_bytes).collect();
+        let mut secret = b"MP\x01".to_vec();
+        secret.extend_from_slice(value.as_bytes());
         ensure!(
             !secret.is_empty() && secret.len() <= 2560,
             "Пароль или токен превышает лимит хранилища Windows."
@@ -111,5 +133,15 @@ pub fn set(service: &str, account: &str, value: &str) -> Result<()> {
     {
         let _ = (service, account, value);
         bail!("Системное хранилище для этой сборки доступно в Windows.")
+    }
+}
+
+pub fn remove(service: &str, account: &str) -> Result<()> {
+    #[cfg(windows)]
+    return platform::remove(service, account);
+    #[cfg(not(windows))]
+    {
+        let _ = (service, account);
+        Ok(())
     }
 }

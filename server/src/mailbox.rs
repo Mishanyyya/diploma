@@ -37,6 +37,13 @@ mod tests {
             let inbox = app.execute("messages", &json!({}))?;
             let rows = inbox["items"].as_array().context("Expected inbox rows")?;
             assert_eq!(rows.len(), 6);
+            let phrase = text(&rows[0],"subject").to_uppercase();
+            app.execute("category",&json!({"name":"По теме","words":[phrase,"клиника"]}))?;
+            let matching = app.execute("messages",&json!({"category":"По теме"}))?;
+            assert!(matching["items"].as_array().unwrap().iter().any(|message| id(message)==id(&rows[0])));
+            assert!(app.execute("letter",&json!({"id":id(&rows[0])}))?["tags"].as_array().unwrap().contains(&json!("По теме")));
+            app.execute("category",&json!({"name":"По теме","words":[]}))?;
+            assert_eq!(app.execute("messages",&json!({"category":"По теме"}))?["items"],json!([]));
             let key = id(&rows[0]);
             let letter = app.execute("letter", &json!({"id":key}))?;
             assert_eq!(letter["suggestion"], "Учёба");
@@ -72,6 +79,18 @@ mod tests {
                     .len(),
                 1
             );
+            for (provider, suffix) in [("Gmail", "gmail.com"), ("Яндекс.Почта", "yandex.ru")]
+            {
+                let first = format!("first@{suffix}");
+                let second = format!("second@{suffix}");
+                app.store.account(&first, provider, &[], "oauth")?;
+                app.store.account(&second, provider, &[], "oauth")?;
+                assert_eq!(app.store.accounts()?[&first], provider);
+                assert_eq!(app.store.accounts()?[&second], provider);
+                app.execute("disconnect", &json!({"address":first}))?;
+                assert!(!app.store.accounts()?.contains_key(&first));
+                assert_eq!(app.store.accounts()?[&second], provider);
+            }
             Ok(())
         };
         let result = run();
@@ -100,24 +119,23 @@ impl Mailbox {
     pub fn state(&self) -> Result<Value> {
         let mut accounts = Vec::new();
         for (address, provider) in self.store.accounts()? {
-            accounts.push(json!({"address":address,"provider":provider,"folders":self.store.folders(&address)?}));
+            accounts.push(json!({"address":address,"provider":provider,"unread":self.store.unread_inbox(&address)?,"folders":self.store.folders(&address)?,"sync":self.store.setting(&format!("sync:{address}"),json!({}))?}));
         }
         Ok(
             json!({"accounts":accounts,"providers":PROVIDERS,"categories":self.store.categories()?,
             "pinned":self.store.setting("pinned",json!([]))?,"csrf":self.csrf,"demo":self.demo,
-            "rules":self.store.rules()?,"cacheSize":self.store.cache_size()?,
-            "cacheLimit":self.store.setting("cache_limit_mb",json!(256))?,"yandexOAuth":self.oauth.available()}),
+            "rules":self.store.rules()?,"subjectRules":self.subject_rules()?,"cacheSize":self.store.cache_size()?,
+            "cacheLimit":self.store.setting("cache_limit_mb",json!(256))?,"yandexOAuth":self.oauth.available(),"googleOAuth":self.oauth.google_available()}),
         )
     }
 
     fn client(&self, address: &str) -> Result<MailClient> {
         let accounts = self.store.accounts()?;
         let name = accounts.get(address).context("Ящик не подключён.")?;
-        if self
-            .store
-            .setting(&format!("auth:{address}"), json!("password"))?
-            == "oauth"
-        {
+        let auth = self.store.setting(&format!("auth:{address}"), json!("password"))?;
+        if name == mail::CUSTOM {
+            MailClient::custom(address, credentials::get(SERVICE, address)?, &auth)
+        } else if auth == "oauth" {
             MailClient::new(name, address, self.oauth.access(address)?, true)
         } else {
             MailClient::new(name, address, credentials::get(SERVICE, address)?, false)
@@ -147,9 +165,13 @@ impl Mailbox {
                 && !secret.is_empty(),
             "Укажите полный адрес и пароль приложения."
         );
-        let folders = MailClient::new(name, &address, secret.clone(), false)?.verify()?;
+        let config = if name == mail::CUSTOM { params["servers"].clone() } else { json!("password") };
+        let client = if name == mail::CUSTOM {
+            MailClient::custom(&address, secret.clone(), &config)?
+        } else { MailClient::new(name, &address, secret.clone(), false)? };
+        let folders = client.verify()?;
         credentials::set(SERVICE, &address, &secret)?;
-        self.store.account(&address, name, &folders, "password")?;
+        self.store.account_config(&address, name, &folders, &config)?;
         self.state()
     }
 
@@ -199,6 +221,7 @@ impl Mailbox {
         let query = text(scope, "query").trim().to_lowercase();
         let category = text(scope, "category");
         let pairs = self.pairs(scope, !query.is_empty())?;
+        let words = if category.is_empty() { Vec::new() } else { self.subject_words(category)? };
         let tagged: HashSet<_> = self
             .store
             .tags()?
@@ -210,7 +233,7 @@ impl Mailbox {
         let mut seen = HashSet::new();
         for item in self.store.messages(&pairs)? {
             let key = (text(&item, "address").to_owned(), fingerprint(&item));
-            if (!category.is_empty() && !tagged.contains(&key)) || seen.contains(&key) {
+            if (!category.is_empty() && !tagged.contains(&key) && !Self::matches_subject(&item,&words)) || seen.contains(&key) {
                 continue;
             }
             if !query.is_empty() {
@@ -245,6 +268,8 @@ impl Mailbox {
 
     fn sync(&self, scope: &Value) -> Result<Value> {
         let mut errors = Vec::new();
+        let mut checked = HashSet::new();
+        let mut new_counts = BTreeMap::new();
         if !self.demo {
             if scope["catalog"] == true {
                 for address in self.store.accounts()?.keys() {
@@ -255,6 +280,7 @@ impl Mailbox {
                 }
             }
             for (address, folder) in self.pairs(scope, false)? {
+                checked.insert(address.clone());
                 let key = (address.clone(), folder.clone());
                 let cursor = self
                     .cursors
@@ -273,6 +299,17 @@ impl Mailbox {
                 {
                     Ok((version, items)) => {
                         self.remember(&address, &folder, version, &items)?;
+                        if folder.eq_ignore_ascii_case("INBOX") && !older {
+                            let name = format!("inbox-high:{address}");
+                            let last = self.store.setting(&name,json!(null))?;
+                            if let Some(high) = items.iter().filter_map(|m|m["uid"].as_i64()).max() {
+                                let previous = last[1].as_i64().unwrap_or(high);
+                                if last[0] == version {
+                                    new_counts.insert(address.clone(),items.iter().filter(|m|m["uid"].as_i64().unwrap_or(0)>previous && m["unread"]==true).count());
+                                }
+                                self.store.set(&name,&json!([version,if last[0]==version {high.max(previous)} else {high}]))?;
+                            }
+                        }
                         if older || cursor.is_none() {
                             let next = if items.len() < PAGE {
                                 None
@@ -289,7 +326,15 @@ impl Mailbox {
                 }
             }
         }
+        for address in checked {
+            let name = format!("sync:{address}");
+            let mut sync = self.store.setting(&name,json!({}))?;
+            sync["error"] = json!(errors.iter().find_map(|e|e.strip_prefix(&format!("{address}: "))));
+            if sync["error"].is_null() { sync["lastSuccess"] = json!(crate::store::now()); }
+            self.store.set(&name,&sync)?;
+        }
         let mut result = self.messages(scope, &HashSet::new())?;
+        result["newCounts"] = json!(new_counts);
         result["errors"] = json!(errors);
         result["state"] = self.state()?;
         Ok(result)
@@ -329,20 +374,22 @@ impl Mailbox {
         Ok(result)
     }
 
-    fn raw(&self, item: &Value) -> Result<Vec<u8>> {
+    fn raw(&self, item: &Value) -> Result<(Vec<u8>,bool)> {
         let key = id(item);
         if let Some(raw) = self.store.raw(&key)? {
-            return Ok(raw);
+            if self.demo || raw.starts_with(b"X-Multipost-Preview: 2\r\n") {
+                return Ok((raw,true));
+            }
         }
         ensure!(!self.demo, "Демонстрационная копия письма была очищена.");
         let raw = self.client(text(item, "address"))?.raw(item)?;
         self.store.save_raw(&key, &raw)?;
-        Ok(raw)
+        Ok((raw,false))
     }
 
     fn letter(&self, params: &Value) -> Result<Value> {
         let item = self.store.message(&params["id"])?;
-        let raw = self.raw(&item)?;
+        let (raw,cached) = self.raw(&item)?;
         let parsed = mailparse::parse_mail(&raw)?;
         let reply = mail::sender(
             &parsed
@@ -351,7 +398,7 @@ impl Mailbox {
                 .unwrap_or_else(|| text(&item, "sender").into()),
         );
         let signature = fingerprint(&item);
-        let tags: Vec<_> = self
+        let mut tags: Vec<_> = self
             .store
             .tags()?
             .into_iter()
@@ -359,6 +406,9 @@ impl Mailbox {
             .map(|(_, _, tag)| tag)
             .collect();
         let subject = text(&item, "subject").to_lowercase();
+        for (category,words) in self.subject_rules()? {
+            if Self::matches_subject(&item,&words) && !tags.contains(&category) { tags.push(category); }
+        }
         let suggestion = if tags.is_empty() && !self.store.dismissed(&item)? {
             let categories = self.store.categories()?;
             [
@@ -374,18 +424,19 @@ impl Mailbox {
         } else {
             None
         };
+        let attachments: Vec<_> = mail::parts(&parsed).iter().map(|(name, part)| json!({"name":name,"mime":part.ctype.mimetype,"cid":part.headers.get_first_value("Content-ID").unwrap_or_default().trim_matches(['<','>'])})).collect();
         let files: Vec<_> = mail::parts(&parsed)
             .into_iter()
             .map(|(name, _)| name)
             .collect();
         Ok(
-            json!({"body":mail::plain(&raw)?,"files":files,"replyTo":reply,"tags":tags,"suggestion":suggestion}),
+            json!({"cached":cached,"body":mail::plain(&raw)?,"html":mail::html(&parsed)?,"attachments":attachments,"files":files,"replyTo":reply,"tags":tags,"suggestion":suggestion}),
         )
     }
 
     pub fn file(&self, key: &Value, index: usize) -> Result<(String, Vec<u8>)> {
         let item = self.store.message(key)?;
-        let raw = self.raw(&item)?;
+        let (raw,_) = self.raw(&item)?;
         let parsed = mailparse::parse_mail(&raw)?;
         let parts = mail::parts(&parsed);
         let (name, part) = parts.get(index).context("Вложение не найдено.")?;
@@ -434,7 +485,10 @@ impl Mailbox {
             mail::outgoing(address, draft, files)?;
             "Демо: письмо принято к отправке."
         } else {
-            self.client(address)?.send(draft, files)?
+            let client = self.client(address)?;
+            mail::outgoing(address,draft,files.clone())?;
+            if let Some(token) = draft["send_token"].as_str() { self.store.reserve_send(uuid::Uuid::parse_str(token)?)?; }
+            client.send(draft, files).context("Доставка не подтверждена. Перед повтором проверьте папку «Отправленные»")?
         };
         if let Some(key) = params["key"].as_i64() {
             self.store.remove_draft(key)?;
@@ -546,6 +600,35 @@ impl Mailbox {
         self.store.set("pinned", &json!(pins))
     }
 
+    fn subject_words(&self, category: &str) -> Result<Vec<String>> {
+        Ok(serde_json::from_value(self.store.setting(&format!("subject:{category}"),json!([]))?)?)
+    }
+
+    fn subject_rules(&self) -> Result<BTreeMap<String,Vec<String>>> {
+        let mut rules = BTreeMap::new();
+        for category in self.store.categories()? {
+            let words = self.subject_words(&category)?;
+            if !words.is_empty() { rules.insert(category,words); }
+        }
+        Ok(rules)
+    }
+
+    fn matches_subject(item: &Value, words: &[String]) -> bool {
+        if words.is_empty() { return false; }
+        let subject = text(item,"subject").to_lowercase().replace('ё',"е");
+        words.iter().any(|word| subject.contains(word))
+    }
+
+    fn normalized_words(value: &Value) -> Result<Vec<String>> {
+        let words: Vec<String> = serde_json::from_value(value.clone()).context("Введите список слов для темы письма.")?;
+        let mut result = Vec::new();
+        for word in words {
+            let term = word.trim().to_lowercase().replace('ё',"е");
+            if !term.is_empty() && !result.contains(&term) { result.push(term); }
+        }
+        Ok(result)
+    }
+
     fn import(&self, params: &Value) -> Result<()> {
         ensure!(params["version"] == 1, "Неподдерживаемый формат правил.");
         let categories = params["categories"]
@@ -568,9 +651,17 @@ impl Mailbox {
                 && labels.iter().any(|value| Some(*value) == label.as_str())),
             "В файле неверное правило сортировки."
         );
+        let mut subject_rules = BTreeMap::new();
+        if let Some(value) = params.get("subjectRules") {
+            for (category,words) in value.as_object().context("Неверные правила по теме.")? {
+                ensure!(labels.contains(&category.as_str()),"Неизвестная категория в правиле.");
+                subject_rules.insert(category,Self::normalized_words(words)?);
+            }
+        }
         for label in labels {
             self.store.add_category(label)?;
         }
+        for (category,words) in subject_rules { self.store.set(&format!("subject:{category}"),&json!(words))?; }
         for (sender, category) in rules {
             self.store
                 .save_rule(sender, category.as_str().unwrap_or_default())?;
@@ -594,14 +685,27 @@ impl Mailbox {
             "sync" => return self.sync(params),
             "letter" => return self.letter(params),
             "connect" => return self.connect(params),
+            "disconnect" => {
+                let address = text(params, "address");
+                if self.store.accounts()?.contains_key(address) {
+                    if !self.demo {
+                        credentials::remove(SERVICE, address)?;
+                        credentials::remove(crate::oauth::SERVICE, address)?;
+                    }
+                    self.store.remove_account(address)?;
+                }
+                return self.state();
+            }
             "oauth-start" => {
                 ensure!(
                     !self.demo,
                     "Откройте обычный режим для подключения своего ящика."
                 );
-                return self
-                    .oauth
-                    .start(self.store.clone(), text(params, "address"));
+                return self.oauth.start(
+                    self.store.clone(),
+                    text(params, "address"),
+                    text(params, "provider"),
+                );
             }
             "oauth-status" | "oauth-cancel" => {
                 return self
@@ -619,14 +723,20 @@ impl Mailbox {
                 }
                 return Ok(json!({"key":self.store.draft(id,&params["draft"])?}));
             }
+            "backup" => return Ok(json!({"path":self.store.backup()?})),
             "send" => return self.send(params),
-            "category" => self.store.add_category(text(params, "name").trim())?,
+            "category" => {
+                let name = text(params,"name").trim();
+                let words = params.get("words").map(Self::normalized_words).transpose()?;
+                self.store.add_category(name)?;
+                if let Some(words) = words { self.store.set(&format!("subject:{name}"),&json!(words))?; }
+            }
             "pin" => self.toggle_pin(&params["entry"])?,
             "tag" | "dismiss" | "seen" | "move" => self.edit_letter(action, params)?,
             "cache" => self.store.trim(params["limit"].as_i64())?,
             "export" => {
                 return Ok(json!({"version":1,"categories":self.store.categories()?,
-                "rules":self.store.rules()?,"pinned":self.store.setting("pinned",json!([]))?}));
+                "rules":self.store.rules()?,"subjectRules":self.subject_rules()?,"pinned":self.store.setting("pinned",json!([]))?}));
             }
             "import" => self.import(params)?,
             "delete-rule" => self.store.delete_rule(text(params, "sender"))?,
