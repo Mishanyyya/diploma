@@ -1,7 +1,7 @@
 const { app, BrowserWindow, shell, ipcMain, systemPreferences } = require("electron");
 const { spawn } = require("node:child_process");
 const { join } = require("node:path");
-const { existsSync } = require("node:fs");
+const { existsSync, statSync } = require("node:fs");
 const { createInterface } = require("node:readline");
 
 const root = join(__dirname, "..");
@@ -13,11 +13,12 @@ const windowsBuild = join(root, "dist", "local-rust");
 const packaged = process.platform === "win32" && existsSync(join(windowsBuild, "Multipost.exe"));
 const assets = join(root, "frontend", "dist");
 let child;
+let interfaceVersion;
 
 function startServer() {
-  const built = existsSync(release) && existsSync(join(assets, "index.html"));
-  const executable = built || !packaged ? release : join(windowsBuild, "Multipost.exe");
-  const staticFiles = built || !packaged ? assets : join(windowsBuild, "web-assets");
+  const executable = packaged ? join(windowsBuild, "Multipost.exe") : release;
+  const staticFiles = packaged ? join(windowsBuild, "web-assets") : assets;
+  interfaceVersion = Math.trunc(statSync(join(staticFiles, "index.html")).mtimeMs);
   const config = join(app.getPath("appData"), "Multipost", "google-oauth.json");
   const args = ["--assets", staticFiles, "--port", String(port)];
   if (!demo) args.push("--real");
@@ -47,7 +48,7 @@ function openExternal(raw) {
 async function start() {
   await startServer();
   const window = new BrowserWindow({
-    title: "Конверт",
+    title: "xMail",
     width: 1340,
     height: 850,
     minWidth: 800,
@@ -84,7 +85,7 @@ async function start() {
       openExternal(target);
     }
   });
-  await window.loadURL(url + "?desktop=1");
+  await window.loadURL(url + "?desktop=1&build=" + interfaceVersion);
 }
 
 ipcMain.handle("system-accent", event => {
@@ -116,6 +117,6 @@ ipcMain.handle("open-consent", (event, raw) => {
 app.on("window-all-closed", () => app.quit());
 app.on("will-quit", () => child?.kill());
 app.whenReady().then(start).catch(error => {
-  require("electron").dialog.showErrorBox("Конверт", error.message);
+  require("electron").dialog.showErrorBox("xMail", error.message);
   app.quit();
 });

@@ -24,7 +24,7 @@ function paletteFor(theme,tone) {
   return {...base,...tones[theme]?.[tone]};
 }
 const storageKey = "appearance";
-const defaults = { colors:{}, folders:"left", reader:"right", font:"system-ui", size:14, tone:"neutral", accent:"palette", css:"" };
+const defaults = { colors:{}, folders:"left", reader:"right", font:"system-ui", size:14, tone:"purple", accent:"palette", css:"" };
 const fonts = ["system-ui","Segoe UI","Arial","Georgia","Consolas"];
 const sheet = new CSSStyleSheet();
 document.adoptedStyleSheets = [...document.adoptedStyleSheets, sheet];
@@ -35,7 +35,7 @@ window.multipostDesktop?.systemAccent?.().then(color => { if (/^#[0-9a-f]{6}$/i.
 function normalize(config) {
   const valid = config && typeof config === "object" ? config : defaults;
   const knownPreset = !valid.tone && ["#eee6d8","#f4f3f0","#eef3ec","#e5dcf4","#202127","#1b2431","#1e2926"].includes(valid.colors?.nav);
-  const oldTone = ["#eef3ec","#1e2926"].includes(valid.colors?.nav) ? "green" : valid.colors?.nav === "#e5dcf4" ? "purple" : "neutral";
+  const oldTone = ["#eef3ec","#1e2926"].includes(valid.colors?.nav) ? "green" : defaults.tone;
   return {
     gradient: valid.gradient !== false,
     tone: ["neutral","green","purple"].includes(valid.tone) ? valid.tone : oldTone,
@@ -59,6 +59,7 @@ export function applyAppearance() {
     catch { design = normalize(null); }
   }
   const root = document.documentElement;
+  root.dataset.tone = design.tone;
   root.dataset.gradient = String(design.gradient);
   root.dataset.folderSide = design.folders;
   root.dataset.readerSide = design.reader;

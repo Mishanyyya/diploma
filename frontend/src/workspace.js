@@ -4,6 +4,11 @@ import { applyAppearance, appearanceEditor } from "./appearance.js";
 "use strict";
 
 export const icons = {
+  flag:'<path d="M5 21V4m0 1c5-4 9 4 14 0v10c-5 4-9-4-14 0"/>',
+  filter:'<path d="M4 6h16M7 12h10m-7 6h4"/><circle cx="7" cy="6" r="1"/><circle cx="15" cy="12" r="1"/>',
+  clip:'<path d="m8 13 6-6a3 3 0 0 1 4 4l-8 8a4 4 0 0 1-6-6l8-8"/><path d="m8 13-1 1a1 1 0 0 0 2 2l7-7"/>',
+  pencil:'<path d="m4 20 4-1L20 7l-4-4L4 15zM13 6l4 4"/>',
+  select:'<rect x="4" y="4" width="16" height="16" rx="3"/><path d="m8 12 3 3 5-6"/>',
   calendar: '<rect x="3" y="5" width="18" height="16" rx="3"/><path d="M7 3v4m10-4v4M3 10h18m-14 4h3m3 0h3"/>',
   mail: '<rect x="3" y="5" width="18" height="14" rx="2"/><path d="m4 7 8 6 8-6"/>',
   search: '<circle cx="10.5" cy="10.5" r="5.5"/><path d="m15 15 5 5"/>',
@@ -95,7 +100,7 @@ async function request(action, payload, binary = false) {
 
 function id(item) { return [item.address,item.folder,item.version,item.uid]; }
 function key(item) { return JSON.stringify(id(item)); }
-function parameters() { return {address:app.scope.address || app.address, folder:app.scope.folder, category:app.scope.category, query:app.query}; }
+function parameters() { return {address:app.address, folder:app.scope.folder, sent:app.scope.sent, category:app.scope.category, queue:app.scope.queue, query:app.query}; }
 function shortDate(epoch) {
   if (!epoch) return "";
   const date = new Date(epoch * 1000);
@@ -165,7 +170,10 @@ function pinMenu(element,entry) {
 function showPinMenu(entry) {
   const isPinned = app.data.pinned.some(value => JSON.stringify(value) === JSON.stringify(entry));
   showPalette("Действия",() => [["Навигация",[
-    ...(entry[0] === "category" ? [{label:"Настроить правило и теги",run:()=>newCategory(entry[1])}] : []),
+    ...(entry[0] === "category" ? [
+      {label:"Настроить фильтр и теги",run:()=>newCategory(entry[1])},
+      {label:"Удалить категорию",run:()=>deleteCategory(entry[1])}
+    ] : []),
     {label:isPinned ? "Открепить" : "Закрепить",run:async () => {
       try { applyData(await request("pin",{entry})); }
       catch (error) { status(error.message); }
@@ -228,10 +236,18 @@ function serviceMenu(provider) {
     {label:"Настройки почтовых ящиков",run:()=>settingsTab("accounts")}
   ]]]);
 }
+function accountMenu(account) {
+  showPalette(account.label || account.address,()=>[["Ящик",[
+    {label:"Переименовать ящик",run:()=>renameAccount(account)},
+    {label:"Фильтры этого ящика",run:()=>accountRules(account.address)},
+    {label:"Настройки почтовых ящиков",run:()=>settingsTab("accounts")}
+  ]]]);
+}
 function updateSidebar() {
   const sidebar = $("#sidebar");
   if (views) return views.sidebar(sidebar,{
-    app, expanded, persist, changeScope, showPinMenu, folderGlyph, accountDialog, newCategory, hiddenServices, serviceMenu,
+    app, expanded, persist, changeScope, selectAccount, showPinMenu, folderGlyph, accountDialog, newCategory, hiddenServices,serviceMenu,accountMenu,
+    renameAccount,deleteCategory,openRules:()=>settingsTab("rules"), accountSettings:()=>settingsTab("accounts"),
   });
   sidebar.replaceChildren();
   const pinned = section("Закреплённые");
@@ -278,11 +294,17 @@ function updateSidebar() {
   sidebar.append(categories);
 }
 
+function selectAccount(address) {
+  if(app.scope.drafts) return changeScope({name:"Входящие",address},true);
+  const active = app.data.accounts.find(a=>a.address===address);
+  const sameFolder = !app.scope.folder || (active ? active.folders.some(f=>f.name===app.scope.folder) : app.scope.folder==="INBOX");
+  return changeScope(sameFolder ? {...app.scope,address} : {name:"Входящие",address},true);
+}
 function updateAccountSwitch() {
   const menu = $("#account-menu");
   const trigger = $("#accounts");
   const label = app.address || "Все ящики";
-  $("#account-label").textContent = label;
+  $("#account-label").textContent = app.data.accounts.find(a=>a.address===app.address)?.label || label;
   trigger.title = label;
   trigger.setAttribute("aria-label","Выбор ящика: " + label);
   menu.replaceChildren();
@@ -291,12 +313,11 @@ function updateAccountSwitch() {
     const row = button("",() => {
       menu.hidePopover();
       trigger.focus();
-      app.address = account.address;
-      changeScope({name:"Входящие"});
+      selectAccount(account.address);
     },"account-choice",account.address ? "mail" : "inbox");
     const caption = node("span","account-caption");
-    caption.append(node("strong","",account.address || "Все ящики"));
-    if (account.address) caption.append(node("small","",account.provider));
+    caption.append(node("strong","",account.label || account.address || "Все ящики"));
+    if (account.address) caption.append(node("small","",account.label ? account.address : account.provider));
     row.setAttribute("aria-pressed",String(active));
     row.append(caption);
     if (active) row.append(node("span","account-check","✓"));
@@ -307,21 +328,30 @@ function updateAccountSwitch() {
 function applyData(data) {
   app.data = data;
   updateAccountSwitch();
-  $("#mode-label").textContent = data.demo ? "Демо · локально" : "Локальный режим";
+  $("#demo-scenarios").hidden = !data.demo;
+  const failures = data.accounts.filter(a=>a.sync?.error).length;
+  $("#sync-state").dataset.error = String(failures>0);
+  $("#mode-label").textContent = failures ? "Сбой ящиков: "+failures : "Состояние ящиков";
   updateSidebar();
   if (app.active === "settings" && settingsSection === "accounts") renderReader();
 }
 
-async function changeScope(scope) {
+async function changeScope(scope, preserveSearch = false) {
   $("#app .body").classList.remove("mobile-nav");
-  if (scope.address) {
+  if (scope.address !== undefined) {
     app.address = scope.address;
   } else if (scope.category) {
     app.address = "";
   }
   app.scope = scope;
   updateAccountSwitch();
-  app.query = "";
+  if (!preserveSearch) {
+    app.query = "";
+    for (const selector of ["#unread","#with-files"]) $(selector).setAttribute("aria-pressed","false");
+    $("#period").value="0";
+    for(const k of ["sender","recipient","folder","after","before"]) listFilter[k]="";
+  }
+  selectedRows.clear();
   app.active = "inbox";
   app.mobileReading = false;
   app.selected = app.preview = null;
@@ -329,7 +359,9 @@ async function changeScope(scope) {
   renderTabs();
   renderReader();
   await loadList();
-  if (!app.data.demo && !scope.drafts && !scope.category) await syncMessages(false,false);
+  if (!app.data.demo && app.scope === scope && !scope.drafts && !scope.queue && !app.query && navigator.onLine) {
+    await syncMessages(false,false,Boolean(scope.category));
+  }
 }
 
 const selectedRows = new Set();
@@ -342,11 +374,13 @@ function listOptions() {
     inputs[k]=input;form.append(field(label,input));
   }
   const threads=newInput();threads.type="checkbox";threads.checked=listFilter.threads;
+  const period=$("#period").cloneNode(true);
+  period.removeAttribute("id");period.hidden=false;period.value=$("#period").value;
   const submit=node("button","button primary","Применить");submit.type="submit";
-  form.append(field("Группировать ответы в переписки",threads),node("p","dialog-note","Фильтры применяются к загруженному списку или результатам поиска. Область поиска выбирается в меню ящиков."),submit,button("Сбросить",()=>{
-    for (const k of Object.keys(inputs)) inputs[k].value="";threads.checked=false;form.requestSubmit();
+  form.append(field("Период",period),field("Группировать ответы в переписки",threads),node("p","dialog-note","Фильтры применяются к загруженному списку или результатам поиска. Область поиска выбирается в меню ящиков."),submit,button("Сбросить",()=>{
+    for (const k of Object.keys(inputs)) inputs[k].value="";threads.checked=false;period.value="0";form.requestSubmit();
   }));
-  form.onsubmit=e=>{e.preventDefault();for(const [k,input] of Object.entries(inputs)) listFilter[k]=input.value.trim().toLowerCase();listFilter.threads=threads.checked;modal.close();updateList();};
+  form.onsubmit=e=>{e.preventDefault();for(const [k,input] of Object.entries(inputs)) listFilter[k]=input.value.trim().toLowerCase();listFilter.threads=threads.checked;$("#period").value=period.value;modal.close();updateList();};
   dialog([node("h2","","Отбор и вид писем"),form],true);
 }
 function filtered() {
@@ -378,7 +412,7 @@ function bulkTools(rows) {
         catch(error){failures.push(error.message);}
       }
       if(action==="move" && app.preview && items.some(m=>key(m)===key(app.preview.item))) app.preview=null;
-      await loadList();renderReader();status(failures.length ? "Ошибок: "+failures.length+" · "+failures[0] : "Обработано писем: "+items.length);
+      await loadList();renderReader();status(failures.length ? "Ошибок: "+failures.length+" — "+failures[0] : "Обработано писем: "+items.length);
     } finally {bulkBusy=false;updateList();}
   };
   host.replaceChildren(node("span","mail-meta",String(items.length)),choose,
@@ -394,10 +428,15 @@ function bulkTools(rows) {
 
 function updateList() {
   const list = $("#message-list");
+  $("#bulk-mode").hidden = !!app.scope.drafts;
+  const account = app.data?.accounts.find(a=>a.address===app.address);
+  const scopeLabel = account?.label || account?.address || "Все ящики";
+  $("#scope-description").textContent = scopeLabel;
+  $("#search-label").textContent = app.query || "Поиск — " + scopeLabel;
   $("#scope-title").textContent = app.query ? "Результаты поиска" : app.scope.name;
   const info = $("#search-state");
   const failures = (app.data?.accounts || []).filter(a=>a.sync?.error && (!app.address || app.address===a.address));
-  info.textContent = [app.query,app.query && app.remote,!navigator.onLine && "Офлайн · локальные письма",failures.length && "Список неполный: "+failures.map(a=>a.address).join(", ")].filter(Boolean).join(" · ");
+  info.textContent = [app.query,app.query && app.remote,!navigator.onLine && "Офлайн — локальные письма",failures.length && "Список неполный: "+failures.map(a=>a.address).join(", ")].filter(Boolean).join(" — ");
   info.title = failures.map(a=>a.sync.error).join("\n");
   info.hidden = !info.textContent;
   $("#more").hidden = !app.hasOlder || !!app.query || !!app.scope.drafts;
@@ -461,7 +500,7 @@ async function loadList(autoPreview = false) {
       const response = await request("search",parameters());
       if (generation !== app.generation) return;
       app.rows = response.items;
-      app.remote = response.errors.length ? "неполный поиск · "+response.errors.join(" · ") : "включая сервер";
+      app.remote = response.errors.length ? "неполный поиск — "+response.errors.join(" — ") : "включая сервер";
       if (response.errors.length) status(response.errors[0]);
       updateList();
     }
@@ -482,15 +521,20 @@ async function syncMessages(older = false, catalog = true, background = false) {
     const response = await request("sync",{...(background ? {} : parameters()),older,catalog});
     if (response.state) applyData(response.state);
     for (const [address,count] of Object.entries(response.newCounts || {})) {
-      if (count && preferences.notifications?.[address] && window.Notification?.permission === "granted") new Notification("Конверт · "+address,{body:"Новых непрочитанных писем: "+count});
+      if (count && preferences.notifications?.[address] && window.Notification?.permission === "granted") new Notification("xMail — "+address,{body:"Новых непрочитанных писем: "+count});
     }
-    if (generation !== app.generation) return;
-    if (background && (app.scope.folder || app.address || app.scope.category || app.scope.drafts || app.query)) {
-      updateList(); status(response.errors?.[0] || "Входящие обновлены"); return;
+    const sameScope = generation === app.generation &&
+      (!background || !(app.scope.folder || app.scope.sent || app.address || app.scope.category || app.scope.queue || app.scope.drafts || app.query));
+    if (sameScope) {
+      app.rows = response.items;
+      app.hasOlder = response.more;
+      updateList();
+    } else if (!app.scope.drafts && !app.query) {
+      // Sync may have filled the cache while another folder or category was open.
+      await loadList();
+    } else {
+      updateList();
     }
-    app.rows = response.items;
-    app.hasOlder = response.more;
-    updateList();
     status(response.errors?.[0] || "Почта обновлена");
   } catch (error) { status(error.message); }
   finally { app.syncing = false; }
@@ -498,6 +542,7 @@ async function syncMessages(older = false, catalog = true, background = false) {
 
 function renderTabs() {
   const strip = $("#tabs");
+  $("#calendar").setAttribute("aria-pressed",String(app.active==="calendar"));
   if (views) return views.tabs(strip,{app,activate,closeTab});
   strip.replaceChildren();
   for (const tab of app.tabs) {
@@ -531,6 +576,7 @@ function activate(tabKey) {
   const tab = app.tabs.find(tab=>tab.key===tabKey);
   if (!tab) return;
   app.active = tabKey;
+  if (app.data) updateSidebar();
   app.mobileReading = tabKey !== "inbox";
   $(".panes").classList.toggle("settings-open",["settings","calendar"].includes(tabKey));
   renderTabs();
@@ -543,10 +589,12 @@ async function closeTab(tabKey) {
   const index = app.tabs.findIndex(tab => tab.key === tabKey);
   if (index < 0) return;
   const tab = app.tabs[index];
+  if (tab.type === "draft" && tab.sendPending) {status("Дождитесь результата или отмените отправку в редакторе.");return;}
   if (tab.type === "draft") {
     try { await saveDraft(tab); }
     catch (error) { status(error.message); return; }
   }
+  if (tab.inlineView?.inlineDraft===tab) tab.inlineView.inlineDraft=null;
   app.tabs.splice(index,1);
   if (app.active === tabKey) activate(app.tabs.slice(0,index).at(-1)?.key || "inbox");
   else { renderTabs(); renderReader(); }
@@ -602,7 +650,9 @@ function renderTab(reader,tab) {
 
 function drawLetter(reader,view) {
   if (views) return views.letter(reader,{
-    view,senderName,initial,longDate,respond,letterActions,letterAction,confirmAction,downloadAttachment,fetchAttachment,
+    view,senderName,initial,longDate,respond,letterActions,letterAction,archiveLetter,downloadAttachment,fetchAttachment,
+    account:app.data.accounts.find(a=>a.address===view.item.address),
+    openLetter,loadConversation,loadConversationLetter,startInlineReply,mountInlineReply,closeTab,activate,demo:app.data.demo,
   });
   const {item,data} = view;
   const article = node("article","letter");
@@ -611,7 +661,7 @@ function drawLetter(reader,view) {
   const avatar = node("span","avatar",initial(senderName(item.sender)));
   const contact = node("div");
   contact.append(node("div","correspondent",senderName(item.sender)),
-    node("div","mail-meta",(data.replyTo || item.sender) + "  ·  " + item.address));
+    node("div","mail-meta",(data.replyTo || item.sender) + " — " + item.address));
   meta.append(avatar,contact,node("time","letter-date",longDate(item.date)));
   const controls = node("div","actions");
   controls.append(button("Ответить",() => respond(view,false),"button quiet","reply"),
@@ -627,7 +677,7 @@ function drawLetter(reader,view) {
       button("Скрыть",() => letterAction(view,"dismiss"),"button quiet"));
     article.append(prompt);
   } else if (data.tags.length) {
-    article.append(node("p","mail-meta",data.tags.join(" · ")));
+    article.append(node("p","mail-meta",data.tags.join(" — ")));
   }
   article.append(node("div","letter-body",data.body || "Письмо без текста"));
   if (data.files.length) {
@@ -647,7 +697,9 @@ async function fetchAttachment(view,index) {
 async function downloadAttachment(view,index,name) {
   try {
     const response = await request("attachment",{id:id(view.item),index},true);
-    download(await response.blob(),name);
+    if (app.data.demo && /\.txt$/i.test(name)) {
+      dialog([node("h2","",name),node("pre","demo-attachment",await response.text()),button("Закрыть",()=>modal.close())],true);
+    } else download(await response.blob(),name);
   } catch (error) { status(error.message); }
 }
 
@@ -660,9 +712,16 @@ function download(blob,name) {
   setTimeout(() => URL.revokeObjectURL(url),2000);
 }
 
+function archiveLetter(view) {
+  const folders = app.data.accounts.find(a=>a.address===view.item.address)?.folders || [];
+  const archive = folders.find(f=>f.flags?.includes("\\archive") || /^(archive|архив)$/i.test(f.label));
+  if (!archive || archive.name===view.item.folder) return status(archive ? "Письмо уже в архиве." : "У этого ящика нет папки «Архив».");
+  return letterAction(view,"move",{destination:archive.name,archive:true});
+}
 async function letterAction(view,action,fields = {}) {
   try {
-    applyData(await request(action,{id:id(view.item),...fields}));
+    const state = await request(action,{id:id(view.item),...fields});
+    applyData(state);
     if (action === "move") {
       if (app.preview === view) app.preview = null;
       if (view.key) closeTab(view.key);
@@ -672,11 +731,23 @@ async function letterAction(view,action,fields = {}) {
       await loadLetter(view);
     }
     await loadList();
+    if (fields.archive) {
+      status(state.movedId ? "Письмо в архиве" : "Письмо в архиве. Его можно переместить обратно из папки «Архив».");
+      if (state.movedId) {
+        const undo = button("Отменить",async()=>{
+          undo.disabled=true;
+          try { applyData(await request("move",{id:state.movedId,destination:view.item.folder}));await loadList();status("Письмо возвращено");undo.remove(); }
+          catch(error){status(error.message);undo.disabled=false;}
+        },"status-link");
+        $("#status-action").replaceChildren(undo);
+      }
+    }
   } catch (error) { status(error.message); }
 }
 
 function letterActions(view) {
   showPalette("Действия с письмом", () => [["Действия",[
+    {label:"Переслать",run:()=>respond(view,true)},
     {label:view.item.unread ? "Отметить прочитанным" : "Отметить непрочитанным",run:() => letterAction(view,"seen",{read:view.item.unread})},
     {label:"Переместить в папку",run:() => showPalette("Выбрать папку",query => [["Папки",
       app.data.accounts.find(account => account.address === view.item.address).folders
@@ -685,6 +756,10 @@ function letterActions(view) {
     {label:"Добавить в категорию",run:() => showPalette("Выбрать категорию",query => [["Категории",
       app.data.categories.filter(category => matches(category,query)).map(category => ({label:category,run:() => letterAction(view,"tag",{category})}))]])},
     {label:"Переместить в корзину",run:() => letterAction(view,"move",{trash:true})},
+    ...(view.data.suggestion ? [
+      {label:"Рекомендуемая категория: "+view.data.suggestion,run:()=>letterAction(view,"tag",{category:view.data.suggestion})},
+      {label:"Скрыть рекомендацию",run:()=>letterAction(view,"dismiss")}
+    ] : []),
     {label:"Всегда добавлять письма отправителя в категорию",run:() => showPalette("Категория для этого отправителя",query => [["Категории",
       app.data.categories.filter(category=>matches(category,query)).map(category=>({label:category,run:()=>letterAction(view,"tag",{category,always:true})}))]])},
   ]]]);
@@ -758,11 +833,14 @@ function commandPalette() {
   const commands = [
     {label:"Написать письмо",detail:"Ctrl+N",run:() => compose()},
     {label:"Открыть календарь",run:calendarTab},
+    {label:"Настроить правила сортировки",run:()=>settingsTab("rules")},
     {label:"Открыть настройки",run:() => settingsTab()},
     {label:"Управление почтовыми ящиками",run:() => settingsTab("accounts")},
     {label:"Подключить ящик",run:() => accountDialog()},
     {label:"Обновить почту",detail:"F5",run:() => syncMessages()},
-    {label:"Открыть входящие",run:() => changeScope({name:"Входящие"})},
+    {label:"Открыть входящие",run:() => changeScope({name:"Входящие",folder:"INBOX"})},
+    {label:"Открыть отправленные",run:() => changeScope({name:"Отправленные",sent:true,address:""})},
+    {label:"На ответ",run:() => changeScope({name:"На ответ",queue:true})},
     {label:"Открыть черновики",run:() => changeScope({name:"Черновики",drafts:true})},
   ];
   showPalette("Письма, папки и команды",query => {
@@ -785,8 +863,49 @@ function commandPalette() {
       activate("inbox");
       loadList();
     }});
-    return [["Письма",mail],["Команды",commandResults],["Переход",navigation]];
+    return [["Поиск",[mail.pop()]],["Письма в текущем списке",mail],["Команды",commandResults],["Переход",navigation]];
   },app.query);
+}
+
+function connectionStatus() {
+  const rows=app.data.accounts.map(account=>{
+    const row=node("div","connection-row");
+    row.append(node("strong","",account.label || account.address));
+    if(account.label) row.append(node("span","mail-meta",account.address));
+    const latest=account.sync?.lastSuccess;
+    row.append(node("small","mail-meta",latest ? "Последнее обновление: "+longDate(latest) : "Ещё не синхронизирован"));
+    if(account.sync?.error) row.append(node("p","dialog-error",account.sync.error));
+    if(app.data.demo) row.append(button(account.sync?.error ? "Восстановить соединение" : "Сымитировать сбой",async()=>{
+      try { applyData(await request("demo-connection",{address:account.address,offline:!account.sync?.error}));updateList();connectionStatus(); }
+      catch(error){status(error.message);}
+    }));
+    return row;
+  });
+  const actions=node("div","controls");
+  actions.append(button("Обновить все ящики",()=>{modal.close();syncMessages(false,true,true);}),button("Закрыть",()=>modal.close(),"button quiet"));
+  dialog([node("h2","","Состояние ящиков"),...rows,actions],true);
+}
+function demoScenarios() {
+  const steps=node("ol","demo-steps");
+  for (const step of [
+    "Найдите «макет» через Ctrl+K. У писем Анны и Леры одинаковая тема. Сравните ящики.",
+    "Отметьте письмо Анны «На ответ», начните ответ и проверьте адрес «От». Отмените демо-отправку или откройте черновик позже.",
+    "В состоянии ящиков сымитируйте сбой «Работы». Откройте сохранённый ответ. После восстановления повторите отправку вручную.",
+    "Найдите «ревью», включите «С вложениями» и смените область поиска на «Работа». Откройте текстовое вложение.",
+  ]) steps.append(node("li","",step));
+  const actions=node("div","controls");
+  actions.append(button("Состояние ящиков",connectionStatus),button("Сбросить демо",()=>confirmAction("Сбросить демо?","Добавленные демо-ящики, черновики и отметки будут удалены.",async()=>{
+    try {
+      if(app.tabs.some(tab=>tab.sendPending)){status("Завершите или отмените демо-отправку.");return;}
+      for(const tab of app.tabs)clearTimeout(tab.saveTimer);
+      await Promise.all(app.tabs.map(tab=>tab.saving).filter(Boolean));
+      const data=await request("demo-reset",{});
+      app.tabs.splice(1);$("#status-action").replaceChildren();applyData(data);
+      await changeScope({name:"Входящие",address:""});status("Демо — вымышленные письма");
+    }
+    catch(error){status(error.message);}
+  },"Сбросить")));
+  dialog([node("h2","","Сценарии демо"),steps,actions],true);
 }
 
 function field(label,control) {
@@ -807,34 +926,82 @@ function confirmAction(title,description,run,verb = "Подтвердить") {
   },"button primary"));
   dialog([node("h2","",title),node("p","dialog-note",description),buttons],true);
 }
-function newCategory(existing) {
+function renameAccount(account) {
+  const form=node("form");
+  const label=newInput(account.label || "");
+  label.maxLength=48;label.placeholder=account.address;
+  const feedback=node("p","dialog-error");
+  const submit=node("button","button primary","Сохранить");submit.type="submit";
+  form.append(node("p","dialog-note",account.address),field("Название ящика",label),node("p","dialog-note","Если оставить поле пустым, будет отображаться адрес."),feedback,submit);
+  form.onsubmit=async event=>{
+    event.preventDefault();submit.disabled=true;
+    try {applyData(await request("rename-account",{address:account.address,label:label.value}));modal.close();updateList();if(app.active!=="settings")renderReader();}
+    catch(error){feedback.textContent=error.message;}finally{submit.disabled=false;}
+  };
+  dialog([node("h2","","Переименовать ящик"),form],true);label.focus();label.select();
+}
+
+function deleteCategory(name) {
+  confirmAction("Удалить категорию?", "«"+name+"» и её правила исчезнут из xMail. Письма останутся в папках.",async()=>{
+    try {applyData(await request("delete-category",{name}));if(app.scope.category===name)await changeScope({name:"Входящие",address:""});else renderReader();}
+    catch(error){status(error.message);}
+  },"Удалить");
+}
+
+let rulesAddress="";
+function accountRules(address) {
+  rulesAddress=address;
+  settingsTab("rules");
+}
+
+function newCategory(existing, initialAddress = "") {
   const editing = typeof existing === "string";
   const input = newInput(editing ? existing : "");
   input.readOnly = editing;
-  const words = new Set(editing ? app.data.subjectRules?.[existing] || [] : []);
+  const scope=node("select");
+  scope.append(option("","Все ящики"),...app.data.accounts.map(a=>option(a.address,a.label ? a.label+" — "+a.address : a.address)));
+  scope.value=initialAddress;
   const terms = newInput();
-  const tags = node("div","rule-tags");
-  function drawTags() {
-    tags.replaceChildren();
-    for (const word of words) {
-      const chip = button(word,()=>{ words.delete(word); drawTags(); terms.focus(); },"button rule-tag","close");
-      chip.setAttribute("aria-label","Убрать тег " + word);
-      tags.append(chip);
-    }
+  const people = newInput();
+  people.placeholder="anna@example.org, ivan@example.org";
+  people.inputMode="email";
+  const known = node("datalist");
+  known.id="rule-senders";
+  const senders=new Map();
+  for (const item of app.rows) {
+    const header = item.sender || "";
+    const address = (header.match(/<([^>]+)>/)?.[1] || header).trim().toLowerCase();
+    if (address.includes("@")) senders.set(address,senderName(header));
   }
-  function addTerms() {
-    for (const term of terms.value.split(",")) {
-      const value = term.trim().toLowerCase();
-      if (value) words.add(value);
+  for (const [address,name] of senders) known.append(option(address,name));
+  people.setAttribute("list",known.id);
+  function tokenField(control, readScope) {
+    const tags=node("div","rule-tags");
+    let tokens;
+    function draw() {
+      tags.replaceChildren();
+      for (const token of tokens) {
+        const chip=button(token,()=>{tokens.delete(token);draw();control.focus();},"button rule-tag","close");
+        chip.setAttribute("aria-label","Убрать "+token);
+        tags.append(chip);
+      }
     }
-    terms.value = ""; drawTags();
+    const reset=()=>{tokens=new Set(editing ? readScope() || [] : []);control.value="";draw();};
+    const collect=()=>{
+      for (const value of control.value.split(/[,;\n]+/).map(piece=>piece.trim().toLowerCase()).filter(Boolean)) tokens.add(value);
+      control.value="";draw();return [...tokens];
+    };
+    control.onkeydown=event=>{
+      if (!event.isComposing && (event.key==="," || event.key==="Enter") && control.value.trim()) {
+        event.preventDefault();collect();
+      }
+    };
+    reset();
+    return {tags,reset,collect};
   }
-  drawTags();
-  terms.onkeydown = event => {
-    if (!event.isComposing && (event.key === "," || event.key === "Enter") && terms.value.trim()) {
-      event.preventDefault(); addTerms();
-    }
-  };
+  const subjectTokens=tokenField(terms,()=>scope.value ? app.data.scopedSubjectRules?.[existing]?.[scope.value] : app.data.subjectRules?.[existing]);
+  const senderTokens=tokenField(people,()=>app.data.peopleRules?.[existing]?.[scope.value]);
+  scope.onchange=()=>{subjectTokens.reset();senderTokens.reset();};
   terms.placeholder = "клиника, анализы, приём врача";
   input.required = true;
   input.maxLength = 68;
@@ -844,13 +1011,25 @@ function newCategory(existing) {
   const save = node("button","button primary",editing ? "Сохранить" : "Создать");
   save.type = "submit";
   buttons.append(button("Отмена",() => modal.close(),"button quiet"),save);
-  form.append(field("Название",input),field("Теги по теме письма",terms),tags,
-    node("p","dialog-note","Введите слово или фразу и нажмите Enter. Можно вставить несколько через запятую. Для отбора достаточно одного совпадения."),feedback,buttons);
+  form.append(field("Название",input),field("Область фильтра",scope),field("Слова в теме",terms),subjectTokens.tags,
+    field("Отправители",people),known,senderTokens.tags,
+    node("p","dialog-note","Введите слова или полные адреса через запятую. Для отбора достаточно совпадения по теме или отправителю."),feedback,buttons);
   form.addEventListener("submit",async event => {
     event.preventDefault();
-    addTerms();
-    try { applyData(await request("category",{name:input.value,words:[...words]})); modal.close(); if (app.active === "settings" && settingsSection === "rules") renderReader(); else await changeScope({name:input.value.trim(),category:input.value.trim()}); }
+    save.disabled=true;
+    try {
+      const name=input.value.trim();
+      applyData(await request("category",{name,address:scope.value,words:subjectTokens.collect(),people:senderTokens.collect()}));
+      modal.close();
+      if (app.active === "settings" && settingsSection === "rules") {
+        renderReader();
+        if (app.scope.category===name && !app.query) await loadList();
+      } else {
+        await changeScope({name,category:name,address:scope.value});
+      }
+    }
     catch (error) { feedback.textContent = error.message; }
+    finally {save.disabled=false;}
   });
   dialog([node("h2","",editing ? "Правило категории" : "Новая категория"),form],true);
   (editing ? terms : input).focus();
@@ -863,14 +1042,29 @@ const domains = {
 };
 const passwordPages = {"Mail.ru":"https://account.mail.ru/user/2-step-auth/passwords/",
   "Яндекс.Почта":"https://id.yandex.ru/security/app-passwords","Gmail":"https://myaccount.google.com/apppasswords"};
-function accountDialog(preferred = "") {
+function accountDialog(preferred = "", reconnect = null) {
   if (app.data.demo) {
-    const body = node("p","dialog-note","Эта вкладка использует демонстрационные письма. Для реального ящика запусти локальный сервер с параметром --real.");
-    dialog([node("h2","","Подключить свой ящик"),body,button("Закрыть",() => modal.close())],true);
+    const form=node("form");
+    const label=newInput("Проекты"), email=newInput("projects@example.test"), service=node("select");
+    email.type="email";email.required=label.required=true;label.maxLength=48;
+    for (const name of app.data.providers) service.append(option(name,name));
+    service.value=preferred || app.data.providers[0];
+    const feedback=node("p","dialog-error");
+    const submit=node("button","button primary","Добавить ящик");submit.type="submit";
+    form.append(field("Сервис",service),field("Адрес",email),field("Название",label),node("p","dialog-note","Демо-адрес на example.test. Пароль не нужен."),feedback,submit);
+    form.onsubmit=async event=>{
+      event.preventDefault();submit.disabled=true;
+      try { applyData(await request("connect",{address:email.value,provider:service.value,label:label.value}));modal.close();await changeScope({name:"Входящие",address:email.value.toLowerCase()}); }
+      catch(error){feedback.textContent=error.message;}finally{submit.disabled=false;}
+    };
+    dialog([node("h2","","Добавить демо-ящик"),form],true);
+    label.focus();
     return;
   }
   const form = node("form");
   const email = newInput();
+  const label = newInput(reconnect?.label);label.maxLength=48;label.placeholder="Например, Работа";
+  if(reconnect){email.value=reconnect.address;email.readOnly=true;}
   email.type = "email"; email.required = true; email.placeholder = preferred === "Яндекс.Почта" ? "name@yandex.ru" : "name@example.ru"; email.autocomplete = "username";
   const provider = node("select");
   provider.required = true;
@@ -907,7 +1101,7 @@ function accountDialog(preferred = "") {
   };
   steps.append(
     step("Разрешите доступ к почте","Включите IMAP и способ входа «Пароли приложений и OAuth-токены».","Открыть настройки почты","https://mail.yandex.ru/?dpda=yes"),
-    step("Создайте пароль для Конверта","Выберите тип «Почта» и название «Конверт». Скопируйте выданный пароль.","Создать пароль в Яндексе",passwordPages["Яндекс.Почта"]),
+    step("Создайте пароль для xMail","Выберите тип «Почта» и название «xMail». Скопируйте выданный пароль.","Создать пароль в Яндексе",passwordPages["Яндекс.Почта"]),
     step("Подключите ящик","Введите полный адрес и вставьте созданный пароль в поле ниже.","Инструкция Яндекса","https://yandex.ru/support/yandex-360/customers/mail/ru/mail-clients/others")
   );
   setup.append(node("h3","","Подключение Яндекс Почты"),steps);
@@ -926,7 +1120,7 @@ function accountDialog(preferred = "") {
   },"button quiet");
   const passwordInput = node("div","password-input");
   passwordInput.append(password,reveal);
-  form.append(field("Адрес",email),field("Сервис",provider),servers,setup,field("Пароль",passwordInput),note,error,buttons);
+  form.append(field("Сервис",provider),field("Адрес",email),field("Название ящика",label),servers,setup,field("Пароль",passwordInput),note,error,buttons);
   function updateHelp() {
     servers.disabled = servers.hidden = provider.value !== "Другой сервис";
     setup.hidden = provider.value !== "Яндекс.Почта";
@@ -952,11 +1146,11 @@ function accountDialog(preferred = "") {
     error.textContent = "";
     try {
       const endpoints = Object.fromEntries(Object.entries(hostInputs).map(([k,input])=>[k,k.endsWith("port") ? Number(input.value) : input.value.trim()]));
-      applyData(await request("connect",{address:email.value,provider:provider.value,password:password.value,
+      applyData(await request("connect",{address:email.value,label:label.value,provider:provider.value,reconnect:!!reconnect,password:password.value,
         servers:servers.disabled ? undefined : {...endpoints,starttls:security.value === "starttls"}}));
       password.value = "";
       modal.close();
-      await syncMessages();
+      await changeScope({name:"Входящие",address:email.value.trim().toLowerCase()});
     } catch (failure) { error.textContent = failure.message; }
     finally { submit.disabled = false; submit.textContent = "Подключить"; }
   });
@@ -972,29 +1166,53 @@ function scheduleUpdates() {
   const minutes = preferences.refreshMinutes ?? 3;
   if (minutes && !app.data?.demo) refreshTimer = setInterval(()=>{if(navigator.onLine && app.data?.accounts.length) syncMessages(false,false,true);},minutes*60000);
 }
-function compose(draft = {},draftId = null) {
+function compose(draft = {},draftId = null,inlineView = null) {
   if (!app.data.accounts.length) return accountDialog();
   const existing = draftId === null ? null : app.tabs.find(tab => tab.draftId === draftId);
   if (existing) return activate(existing.key);
   const tab = {key:"compose-" + ++draftSequence,name:draft.subject || "Новое письмо",type:"draft",draftId,
-    draft:{address:app.address || app.data.accounts[0].address,recipient:"",subject:"",body:"",files:[],send_token:crypto.randomUUID(),...draft}};
+    inlineView,draft:{address:app.address,recipient:"",subject:"",body:"",files:[],send_token:crypto.randomUUID(),...draft}};
   app.tabs.push(tab);
-  activate(tab.key);
+  if (!inlineView) activate(tab.key);
+  return tab;
 }
 
-function respond(view,forward) {
+function respond(view,forward,inlineView = null) {
   const {item,data} = view;
   const prefix = forward ? "Fwd: " : "Re: ";
   const subject = item.subject.toLowerCase().startsWith(prefix.toLowerCase()) ? item.subject : prefix + item.subject;
-  compose({address:item.address,recipient:forward ? "" : data.replyTo,
-    subject,body:"\n\n" + item.sender + ":\n" + data.body.split("\n").map(line => "> " + line).join("\n"),
-    reply_to:forward ? "" : item.message_id,forward:forward ? id(item) : null,
-    forwardNames:forward ? data.files : [],forwardFiles:forward ? data.files.map((_,index) => index) : []});
+  const references = [...new Set([item.thread,...(item.references || []),...(data.references || [])].filter(Boolean))].join(" ");
+  return compose({address:item.address,recipient:forward ? "" : data.replyTo,
+    reply_account:forward ? "" : item.address,reply_ref:forward ? "" : data.replyRef,
+    subject,body:inlineView ? "" : "\n\n" + item.sender + ":\n" + data.body.split("\n").map(line => "> " + line).join("\n"),
+    reply_to:forward ? "" : item.message_id,references:forward ? "" : references,forward:forward ? id(item) : null,
+    forwardNames:forward ? data.files : [],forwardFiles:forward ? data.files.map((_,index) => index) : []},null,inlineView);
 }
 
-async function saveDraft(tab) {
+function loadConversation(view,refresh) {
+  return request("conversation",{id:id(view.item),refresh});
+}
+async function loadConversationLetter(item) {
+  return {item,data:await request("letter",{id:id(item)})};
+}
+function startInlineReply(parent,target) {
+  if(parent.inlineDraft?.sendPending) return;
+  const existing=app.tabs.find(tab=>tab.type==="draft" && tab.draft.reply_ref===target.data.replyRef && tab.draft.reply_account===target.item.address);
+  const draft=existing || respond(target,false,parent);
+  if(!draft) return;
+  draft.inlineView=parent;
+  parent.inlineDraft=draft;
+  renderTabs();
+  renderReader();
+}
+function mountInlineReply(host,tab) {
+  drawEditor(host,tab,true);
+  host.parentElement.scrollIntoView({block:"nearest"});
+}
+
+async function saveDraft(tab,forDelivery = false) {
   clearTimeout(tab.saveTimer);
-  if (tab.sendPending) return;
+  if (tab.sendPending && !forDelivery) return;
   const cached = tab.draft;
   if (!tab.draftId && !cached.recipient && !cached.subject && !cached.body && !cached.files.length && !cached.forwardFiles?.length) return;
   tab.saving = (tab.saving || Promise.resolve()).catch(() => {}).then(async () => {
@@ -1010,12 +1228,16 @@ function queueSave(tab) {
   tab.saveTimer = setTimeout(() => saveDraft(tab).catch(error => status(error.message)),700);
 }
 
-function drawEditor(reader,tab) {
-  const article = node("article","editor");
+function drawEditor(reader,tab,inline=false) {
+  const article = node("article",inline ? "editor inline-reply" : "editor");
   const form = node("form");
+  form.inert = Boolean(tab.sendPending);
   const sender = node("select");
-  sender.append(...app.data.accounts.map(account => option(account.address,account.address)));
-  sender.value = tab.draft.address;
+  sender.required=true;
+  const placeholder=option("","Выберите адрес отправителя");placeholder.disabled=true;
+  sender.append(placeholder);
+  sender.append(...app.data.accounts.map(account => option(account.address,account.label ? account.label+" — "+account.address : account.address)));
+  sender.value = app.data.accounts.some(a=>a.address===tab.draft.address) ? tab.draft.address : "";
   const recipient = newInput(tab.draft.recipient);
   const cc = newInput(tab.draft.cc), bcc = newInput(tab.draft.bcc);
   const contacts = node("datalist"); contacts.id = "compose-contacts";
@@ -1045,6 +1267,14 @@ function drawEditor(reader,tab) {
   const fileInput = node("input");
   fileInput.type = "file"; fileInput.multiple = true; fileInput.hidden = true;
   const feedback = node("p","dialog-error");
+  const senderNote=node("p","sender-warning");
+  function updateSenderNote(){
+    const changed=tab.draft.reply_account && sender.value!==tab.draft.reply_account;
+    senderNote.hidden=!changed;
+    senderNote.textContent=changed ? "Ответ уйдёт с другого адреса. Исходный ящик: "+tab.draft.reply_account : "";
+  }
+  sender.addEventListener("input",updateSenderNote);
+  updateSenderNote();
   feedback.setAttribute("role","status");
   function renderFiles() {
     files.replaceChildren();
@@ -1103,7 +1333,7 @@ function drawEditor(reader,tab) {
         if (app.scope.drafts) loadList();
       },"Удалить"),"button quiet discard-draft","trash"));
   const headers = node("div","compose-headers");
-  headers.append(field("От кого",sender),field("Кому",recipient),field("Тема",subject));
+  headers.append(field("От",sender),senderNote,field("Кому",recipient),field("Тема",subject));
   const copies = node("details","compose-copies");
   copies.open = !!(cc.value || bcc.value);
   copies.append(node("summary","","Копия и скрытая копия"),field("Копия",cc),field("Скрытая",bcc));
@@ -1116,29 +1346,62 @@ function drawEditor(reader,tab) {
       if (!send.disabled) form.requestSubmit(send);
     }
   });
-  form.addEventListener("submit",async event => {
+  form.addEventListener("submit", event => {
     event.preventDefault();
     if (send.disabled || tab.sendPending) return;
-    if (!tab.draft.files.length && !tab.draft.forwardFiles?.length && /во вложении|прикрепляю|прикладываю/i.test(body.value) && !window.confirm("В тексте упоминается вложение. Отправить без файла?")) return;
-    if (!navigator.onLine) { feedback.textContent="Для отправки нужна сеть. Письмо останется в черновиках.";return; }
+    if (!app.data.demo && !navigator.onLine) { feedback.textContent="Для отправки нужна сеть. Письмо останется в черновиках.";return; }
+    const changed = tab.draft.reply_account && sender.value!==tab.draft.reply_account;
+    const missing = !tab.draft.files.length && !tab.draft.forwardFiles?.length && /во вложении|прикрепляю|прикладываю/i.test(body.value);
+    if (app.data.demo || changed || missing) {
+      const actions=node("div","controls");
+      actions.append(button("Вернуться к письму",()=>modal.close(),"button quiet"),button("Отправить",()=>{modal.close();deliver();},"button primary"));
+      dialog([node("h2","","Проверьте адреса"),node("p","send-review","От: "+sender.value),node("p","send-review","Кому: "+recipient.value),
+        ...(changed ? [node("p","sender-warning","У ответа изменён исходный адрес.")] : []),
+        ...(missing ? [node("p","sender-warning","В письме упоминается вложение. Файл не добавлен.")] : []),actions],true);
+    } else deliver();
+  });
+  async function deliver(){
+    if (tab.sendPending) return;
     send.disabled = true;feedback.textContent = "Отправляю письмо…";
+    form.inert = true;
+    const signature = preferences.signatures?.[sender.value] || "";
+    const outgoing = {...tab.draft,body:tab.draft.body+(signature ? "\n\n"+signature : "")};
+    tab.sendPending = true;
     try {
-      await saveDraft(tab);
-      tab.sendPending = true;
-      const signature = preferences.signatures?.[sender.value] || "";
-      const response = await request("send",{key:tab.draftId,draft:{...tab.draft,body:tab.draft.body+(signature ? "\n\n"+signature : "")}});
+      await saveDraft(tab,true);
+      if (app.data.demo && !app.data.accounts.find(a=>a.address===sender.value)?.sync?.error) {
+        const proceed=await new Promise(resolve=>{
+          const box=node("div","controls");
+          const timer=setTimeout(()=>{box.remove();resolve(true);},5000);
+          const cancel=button("Отменить отправку",()=>{clearTimeout(timer);box.remove();$("#status-action").replaceChildren();resolve(false);});
+          $("#status-action").replaceChildren(button("Отменить демо-отправку",()=>cancel.click(),"status-link"));
+          box.append(node("span","","Демо — отправка через 5 секунд"),cancel);
+          article.append(box);
+        });
+        $("#status-action").replaceChildren();
+        if (!proceed) {feedback.textContent="Отправка отменена. Черновик сохранён.";status(feedback.textContent);return;}
+      }
+      const response = await request("send",{key:tab.draftId,draft:outgoing});
+      if (tab.inlineView) {
+        tab.inlineView.threadRevision=(tab.inlineView.threadRevision || 0)+1;
+        tab.inlineView.threadRefresh=!app.data.demo;
+      }
       const saved = new Set(stored("contacts",[]));
       for (const value of [recipient.value,cc.value,bcc.value]) for(const address of value.match(/[\w.+%-]+@[\w.-]+\.[a-z]{2,}/gi) || []) saved.add(address);
       persist("contacts",[...saved].slice(-1500));
       tab.type = "";
       await closeTab(tab.key);
       status(response.message);
-      if (app.scope.drafts) loadList();
+      await loadList();
     } catch (error) { feedback.textContent = error.message; }
-    finally { tab.sendPending = false;send.disabled = false; }
-  });
-  article.append(node("h2","","Новое письмо"),form);
+    finally {
+      tab.sendPending = false;send.disabled = false;form.inert=false;
+      if (!form.isConnected && (app.active===tab.key || tab.inlineView?.inlineDraft===tab) && tab.type==="draft") { const message=feedback.textContent;renderReader();status(message); }
+    }
+  }
+  article.append(node("h2","",inline ? "Ответ в переписке" : "Новое письмо"),form);
   reader.replaceChildren(article);
+  if(inline && !tab.sendPending) body.focus({preventScroll:true});
 }
 
 let settingsSection = "appearance";
@@ -1211,7 +1474,7 @@ function showSettings(reader) {
     for (const account of app.data.accounts) {
       const row = node("div","settings-row account-setting");
       const identity = node("div","account-identity");
-      identity.append(node("strong","",account.address),node("small","",account.provider));
+      identity.append(node("strong","",account.label || account.address),node("small","",account.label ? account.address+" — "+account.provider : account.provider));
       identity.append(node("small","","Непрочитанных среди загруженных входящих: "+(account.unread || 0)));
       identity.append(node("small","",account.sync?.lastSuccess ? "Обновлён "+new Date(account.sync.lastSuccess*1000).toLocaleString("ru") : "Синхронизации ещё не было"));
       if (account.sync?.error) identity.append(node("small","dialog-error",account.sync.error));
@@ -1223,6 +1486,8 @@ function showSettings(reader) {
       const signature = node("textarea"); signature.rows=2;signature.value=preferences.signatures?.[account.address] || "";
       signature.oninput=()=>{preferences.signatures ??= {};preferences.signatures[account.address]=signature.value;saveView();};
       identity.append(field("Уведомления о новых письмах",alerts),field("Подпись при отправке",signature));
+      identity.append(button("Переименовать",()=>renameAccount(account)),button("Фильтры",()=>accountRules(account.address)));
+      if(!app.data.demo) identity.append(button("Обновить пароль",()=>accountDialog(account.provider,account)));
       row.append(identity,button("Отключить",() => confirmAction("Отключить ящик?",
         account.address + " будет отключён. Локальный кэш ящика удалится, черновики сохранятся.",
         () => disconnectAccount(account.address).catch(error => status(error.message)),"Отключить"),"button disconnect"));
@@ -1282,12 +1547,32 @@ function showSettings(reader) {
       "Локальные копии писем будут удалены. Черновики и категории сохранятся.",() => updateCache(null),"Очистить")));
     return;
   }
-  content.append(node("h3","","По теме письма"),button("Новая категория",()=>newCategory(),"button","plus"));
+  const ruleScope=node("select","chip");
+  ruleScope.append(option("","Все ящики"),...app.data.accounts.map(a=>option(a.address,a.label || a.address)));
+  ruleScope.value=rulesAddress;
+  ruleScope.onchange=()=>accountRules(ruleScope.value);
+  content.append(field("Область фильтров",ruleScope),node("h3","","По теме и отправителям"),button("Новая категория",()=>newCategory(undefined,rulesAddress),"button","plus"));
   for (const category of app.data.categories) {
     const row = node("div","settings-row");
     const caption = node("span","setting-caption");
-    caption.append(node("strong","",category),node("small","",(app.data.subjectRules?.[category] || []).join(", ") || "Слова в теме не заданы"));
-    row.append(caption,button("Настроить слова",()=>newCategory(category)));
+    const words=(rulesAddress ? app.data.scopedSubjectRules?.[category]?.[rulesAddress] : app.data.subjectRules?.[category]) || [];
+    const people=app.data.peopleRules?.[category]?.[rulesAddress] || [];
+    const hasFilter=Boolean(words.length || people.length);
+    caption.append(node("strong","",category));
+    if(words.length)caption.append(node("small","","Тема: "+words.join(", ")));
+    if(people.length)caption.append(node("small","","Отправители: "+people.join(", ")));
+    if(!hasFilter)caption.append(node("small","","Фильтр не задан"));
+    const controls=node("div","controls");
+    controls.append(button(hasFilter ? "Изменить фильтр" : "Добавить фильтр",()=>newCategory(category,rulesAddress)));
+    if(hasFilter)controls.append(button("Удалить фильтр",()=>confirmAction("Удалить фильтр для «"+category+"»?","Категория и ручные метки сохранятся.",async()=>{
+      try { applyData(await request("category",{name:category,address:rulesAddress,words:[],people:[]}));renderReader();if(app.scope.category===category && !app.query) await loadList(); }
+      catch(error){status(error.message);}
+    },"Удалить"),"button quiet"));
+    const removeCategory=button("",()=>deleteCategory(category),"button quiet","trash");
+    removeCategory.title="Удалить категорию";
+    removeCategory.setAttribute("aria-label","Удалить категорию «"+category+"»");
+    controls.append(removeCategory);
+    row.append(caption,controls);
     content.append(row);
   }
   const rows = node("div","settings-grid");
@@ -1377,8 +1662,19 @@ document.querySelectorAll("[data-icon]").forEach(element => element.append(glyph
 modal.addEventListener("click",event => {
   if (event.target === modal) modal.close();
 });
-$("#command-trigger").onclick = $("#rail-search").onclick = commandPalette;
+$("#command-trigger").onclick = commandPalette;
 $("#calendar").onclick = calendarTab;
+$("#sync-state").onclick = ()=>app.data && connectionStatus();
+$("#demo-scenarios").onclick = ()=>app.data?.demo && demoScenarios();
+$("#message-list").addEventListener("keydown",event=>{
+  if(!["ArrowUp","ArrowDown","Home","End"].includes(event.key))return;
+  const rows=[...event.currentTarget.querySelectorAll(".message-row")].filter(row=>row.offsetParent);
+  if (!rows.length) return;
+  event.preventDefault();
+  const from=rows.indexOf(document.activeElement);
+  const next=event.key==="Home" ? 0 : event.key==="End" ? rows.length-1 : Math.max(0,Math.min(rows.length-1,from+(event.key==="ArrowUp" ? -1 : 1)));
+  rows[next].focus();
+});
 $("#compose").onclick = () => compose();
 $("#settings").onclick = () => settingsTab();
 $("#sync").onclick = () => syncMessages();
@@ -1429,7 +1725,7 @@ window.multipostDesktop?.onCloseTab?.(closeFocusedTab);
 window.saveDraftsBeforeClose = async () => {
   try {
     if (app.tabs.some(t=>t.sendPending)) {status("Дождитесь результата отправки перед закрытием");return false;}
-    await Promise.all(app.tabs.filter(t=>t.type==="draft").map(saveDraft));
+    await Promise.all(app.tabs.filter(t=>t.type==="draft").map(tab=>saveDraft(tab)));
     return true;
   } catch(error) {status("Не удалось сохранить черновик: "+error.message);return false;}
 };
@@ -1467,7 +1763,7 @@ renderTabs();
 renderReader();
 request("state").then(async data => {
   applyData(data);
-  status(data.demo ? "Демонстрационные ящики" : "Готово");
+  status(data.demo ? "Демо — вымышленные письма" : "Готово");
   await loadList(true);
   if (!data.demo && data.accounts.length) {
     syncMessages();

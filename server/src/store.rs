@@ -78,11 +78,22 @@ impl Store {
                 PRIMARY KEY(address,message_id,category));
             CREATE TABLE IF NOT EXISTS rules(sender TEXT PRIMARY KEY,category TEXT REFERENCES categories(name) ON DELETE CASCADE);
             CREATE TABLE IF NOT EXISTS dismissed(address TEXT,message_id TEXT,PRIMARY KEY(address,message_id));
+            CREATE TABLE IF NOT EXISTS reply_queue(address TEXT,message_id TEXT,PRIMARY KEY(address,message_id));
+            CREATE TABLE IF NOT EXISTS scoped_subject_rules(
+                category TEXT REFERENCES categories(name) ON DELETE CASCADE,
+                address TEXT REFERENCES accounts(address) ON DELETE CASCADE,
+                words TEXT NOT NULL, PRIMARY KEY(category,address)
+            );
+            CREATE TABLE IF NOT EXISTS category_people(
+                category TEXT NOT NULL REFERENCES categories(name) ON DELETE CASCADE,
+                mailbox TEXT NOT NULL, sender TEXT NOT NULL, PRIMARY KEY(category,mailbox,sender)
+            );
         ")?;
-        db.execute(
-            "INSERT OR IGNORE INTO categories VALUES ('Учёба'),('Покупки')",
-            [],
-        )?;
+        db.execute_batch("BEGIN IMMEDIATE;
+            INSERT OR IGNORE INTO categories SELECT 'Учёба' WHERE NOT EXISTS (SELECT 1 FROM settings WHERE name='categories_initialized');
+            INSERT OR IGNORE INTO categories SELECT 'Покупки' WHERE NOT EXISTS (SELECT 1 FROM settings WHERE name='categories_initialized');
+            INSERT OR IGNORE INTO settings VALUES ('categories_initialized','true');
+            COMMIT;")?;
         Ok(store)
     }
 
@@ -127,7 +138,7 @@ impl Store {
         let mut db = self.db()?;
         let tx = db.transaction()?;
         tx.execute(
-            "INSERT OR REPLACE INTO accounts VALUES (?,?)",
+            "INSERT INTO accounts VALUES (?,?) ON CONFLICT(address) DO UPDATE SET provider=excluded.provider",
             params![address, provider],
         )?;
         tx.execute(
@@ -150,6 +161,8 @@ impl Store {
         tx.execute("DELETE FROM messages WHERE address=?", [address])?;
         tx.execute("DELETE FROM tags WHERE address=?", [address])?;
         tx.execute("DELETE FROM dismissed WHERE address=?", [address])?;
+        tx.execute("DELETE FROM reply_queue WHERE address=?", [address])?;
+        tx.execute("DELETE FROM category_people WHERE mailbox=?", [address])?;
         tx.execute(
             "DELETE FROM settings WHERE name=?",
             [format!("auth:{address}")],
@@ -285,6 +298,13 @@ impl Store {
         read_json(raw)
     }
 
+    pub fn account_messages(&self, address: &str) -> Result<Vec<Value>> {
+        let db = self.db()?;
+        let mut statement = db.prepare("SELECT header FROM messages WHERE address=? ORDER BY date,uid")?;
+        let rows = statement.query_map([address],|row|row.get::<_,String>(0))?;
+        rows.map(|row|read_json(row?)).collect()
+    }
+
     pub fn raw(&self, key: &Value) -> Result<Option<Vec<u8>>> {
         let (address, folder, version, uid) = keys(key)?;
         let db = self.db()?;
@@ -336,9 +356,42 @@ impl Store {
         Ok(())
     }
 
-    pub fn move_demo(&self, item: &Value, target: &str) -> Result<()> {
+    pub fn queued(&self) -> Result<std::collections::HashSet<(String,String)>> {
+        let db = self.db()?;
+        let mut query = db.prepare("SELECT address,message_id FROM reply_queue")?;
+        Ok(query.query_map([],|r|Ok((r.get(0)?,r.get(1)?)))?.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn demo_sent(&self, mut item: Value, raw: &[u8]) -> Result<()> {
+        let mut db=self.db()?;
+        let tx=db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let address=text(&item,"address").to_owned();
+        let uid=tx.query_row("SELECT COALESCE(MAX(uid),0)+1 FROM messages WHERE address=? AND folder='Sent'",[&address],|r|r.get::<_,i64>(0))?;
+        item["uid"]=json!(uid);
+        tx.execute("INSERT INTO messages(address,folder,version,uid,date,header,raw) VALUES(?,'Sent',1,?,?,?,?)",params![address,uid,item["date"].as_i64().unwrap_or_else(now),item.to_string(),raw])?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn set_queued(&self,address:&str,message:&str,value:bool) -> Result<()> {
+        self.db()?.execute(if value {"INSERT OR IGNORE INTO reply_queue VALUES (?,?)"} else {"DELETE FROM reply_queue WHERE address=? AND message_id=?"},params![address,message])?;
+        Ok(())
+    }
+
+    pub fn reset_demo(&self) -> Result<()> {
+        self.db()?.execute_batch("BEGIN IMMEDIATE;
+            DELETE FROM accounts; DELETE FROM folders; DELETE FROM messages; DELETE FROM drafts;
+            DELETE FROM reply_queue; DELETE FROM dismissed; DELETE FROM settings;
+            DELETE FROM categories; INSERT INTO categories VALUES ('Учёба'),('Покупки');
+            COMMIT;")?;
+        crate::mail::seed(self)
+    }
+
+    pub fn move_demo(&self, item: &Value, target: &str) -> Result<Value> {
         let address = text(item, "address");
-        let new_uid = self.db()?.query_row(
+        let mut db = self.db()?;
+        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let new_uid = tx.query_row(
             "SELECT COALESCE(MAX(uid),0)+1 FROM messages WHERE address=? AND folder=?",
             params![address, target],
             |r| r.get::<_, i64>(0),
@@ -347,12 +400,11 @@ impl Store {
         moved["folder"] = json!(target);
         moved["uid"] = json!(new_uid);
         moved["version"] = json!(1);
-        let raw = self.raw(&id(item))?;
-        self.remember(address, target, 1, &[moved.clone()])?;
-        if let Some(raw) = raw {
-            self.save_raw(&id(&moved), &raw)?;
-        }
-        self.forget(&id(item))
+        let changed = tx.execute("UPDATE messages SET folder=?, version=1, uid=?, header=? WHERE address=? AND folder=? AND version=? AND uid=?",
+            params![target,new_uid,moved.to_string(),address,text(item,"folder"),item["version"].as_i64(),item["uid"].as_i64()])?;
+        anyhow::ensure!(changed == 1,"Письмо уже перемещено.");
+        tx.commit()?;
+        Ok(id(&moved))
     }
 
     pub fn drafts(&self) -> Result<Vec<Value>> {
@@ -402,6 +454,60 @@ impl Store {
         );
         self.db()?
             .execute("INSERT OR IGNORE INTO categories VALUES(?)", [name])?;
+        Ok(())
+    }
+
+    pub fn delete_category(&self, name: &str) -> Result<()> {
+        let mut db=self.db()?;
+        let tx=db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        tx.execute("DELETE FROM categories WHERE name=?",[name])?;
+        tx.execute("DELETE FROM settings WHERE name=?",[format!("subject:{name}")])?;
+        tx.execute("UPDATE settings SET value=(SELECT json_group_array(json(value)) FROM json_each(settings.value)
+            WHERE NOT (json_extract(value,'$[0]')='category' AND json_extract(value,'$[1]')=?)) WHERE name='pinned'",[name])?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn scoped_subject_rules(&self) -> Result<BTreeMap<String,BTreeMap<String,Vec<String>>>> {
+        let db=self.db()?;
+        let mut stmt=db.prepare("SELECT category,address,words FROM scoped_subject_rules")?;
+        let mut rules=BTreeMap::<String,BTreeMap<String,Vec<String>>>::new();
+        for row in stmt.query_map([],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?)))? {
+            let (category,address,words)=row?;
+            rules.entry(category).or_default().insert(address,serde_json::from_str(&words)?);
+        }
+        Ok(rules)
+    }
+
+    pub fn save_scoped_subject_rule(&self,category:&str,address:&str,words:&[String]) -> Result<()> {
+        let db=self.db()?;
+        if words.is_empty() {
+            db.execute("DELETE FROM scoped_subject_rules WHERE category=? AND address=?",params![category,address])?;
+        } else {
+            db.execute("INSERT OR REPLACE INTO scoped_subject_rules VALUES (?,?,?)",params![category,address,json!(words).to_string()])?;
+        }
+        Ok(())
+    }
+
+    pub fn people_rules(&self, category: Option<&str>) -> Result<BTreeMap<String,BTreeMap<String,Vec<String>>>> {
+        let db = self.db()?;
+        let mut stmt = db.prepare("SELECT category,mailbox,sender FROM category_people WHERE ?1 IS NULL OR category=?1 ORDER BY sender")?;
+        let mut rules = BTreeMap::<String,BTreeMap<String,Vec<String>>>::new();
+        for row in stmt.query_map([category], |r| Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?)))? {
+            let (category,mailbox,sender) = row?;
+            rules.entry(category).or_default().entry(mailbox).or_default().push(sender);
+        }
+        Ok(rules)
+    }
+
+    pub fn save_people_rule(&self, category: &str, mailbox: &str, senders: &[String]) -> Result<()> {
+        let mut db = self.db()?;
+        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        tx.execute("DELETE FROM category_people WHERE category=? AND mailbox=?",params![category,mailbox])?;
+        for sender in senders {
+            tx.execute("INSERT INTO category_people VALUES (?,?,?)",params![category,mailbox,sender])?;
+        }
+        tx.commit()?;
         Ok(())
     }
 

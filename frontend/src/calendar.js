@@ -89,14 +89,14 @@ export function calendarView(host,hooks,scrollPosition = null) {
   header.append(node("h2","",new Intl.DateTimeFormat("ru",{month:"long",year:"numeric"}).format(month)),navigation);
   const actions = node("div","controls");
   actions.append(button("Новое событие",() => editor(),"button primary"),button("Экспорт .ics",() => {
-    const lines = ["BEGIN:VCALENDAR","VERSION:2.0","PRODID:-//Multipost//Calendar//RU","CALSCALE:GREGORIAN"];
+    const lines = ["BEGIN:VCALENDAR","VERSION:2.0","PRODID:-//xMail//Calendar//RU","CALSCALE:GREGORIAN"];
     for (const event of events) {
       const start = new Date(event.date+"T"+event.time);
       const end = new Date(start.getTime()+event.duration*60000);
       lines.push("BEGIN:VEVENT","UID:"+event.id+"@multipost.local","DTSTAMP:"+stamp(new Date()),"DTSTART:"+stamp(start),"DTEND:"+stamp(end),"SUMMARY:"+escape(event.title),"DESCRIPTION:"+escape(event.description),"END:VEVENT");
     }
     lines.push("END:VCALENDAR");
-    download(new Blob([lines.map(fold).join("\r\n")+"\r\n"],{type:"text/calendar;charset=utf-8"}),"multipost-calendar.ics");
+    download(new Blob([lines.map(fold).join("\r\n")+"\r\n"],{type:"text/calendar;charset=utf-8"}),"xMail-calendar.ics");
   }));
   const scroll = node("div","calendar-scroll");
   scroll.tabIndex = 0;
@@ -161,7 +161,7 @@ export function calendarView(host,hooks,scrollPosition = null) {
   for (const event of daily) {
     const row = node("div","calendar-event");
     const detail = node("div");
-    detail.append(node("strong","",event.title),node("p","mail-meta",event.time+" · "+event.duration+" мин"));
+    detail.append(node("strong","",event.title),node("p","mail-meta",event.time+" — "+event.duration+" мин"));
     if (event.description) detail.append(node("p","",event.description));
     row.append(detail,button("Изменить",() => editor(event)),button("Удалить",() => {
       hooks.confirmAction("Удалить событие?",event.title,() => {

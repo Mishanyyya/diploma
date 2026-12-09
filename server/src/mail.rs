@@ -150,6 +150,33 @@ pub fn sender(header: &str) -> String {
         .unwrap_or_default()
 }
 
+pub fn is_sent_folder(folder: &Value) -> bool {
+    folder["flags"].as_array().is_some_and(|flags| flags.iter().any(|flag| flag == "\\sent"))
+        || [text(folder,"label"),text(folder,"name")].into_iter().any(|value|{
+            let leaf = value.rsplit(['/', '\\']).next().unwrap_or(value).trim().to_lowercase();
+            matches!(leaf.as_str(),"sent" | "sent mail" | "sent items" | "отправленные")
+        })
+}
+
+pub fn message_ids(header: &str) -> Vec<String> {
+    let mut ids = Vec::new();
+    for candidate in header.split('>').filter_map(|part| part.rsplit_once('<').map(|(_,id)|id)) {
+        if candidate.len() <= 250 && candidate.contains('@')
+            && candidate.bytes().all(|c|c.is_ascii_graphic() && c!=b'<' && c!=b'>')
+        {
+            let id = format!("<{candidate}>");
+            if !ids.contains(&id) { ids.push(id); }
+            if ids.len() == 100 { break; }
+        }
+    }
+    ids
+}
+
+pub fn thread_references(headers: &[mailparse::MailHeader<'_>]) -> Vec<String> {
+    message_ids(&format!("{} {}",headers.get_first_value("References").unwrap_or_default(),
+        headers.get_first_value("In-Reply-To").unwrap_or_default()))
+}
+
 fn decode_name(name: &str) -> String {
     let mut chunks = name.split('&');
     let mut decoded = chunks.next().unwrap_or_default().to_owned();
@@ -417,11 +444,12 @@ impl MailClient {
             if let Some(layout) = record.bodystructure() {
                 mime_parts(layout, Vec::new(), &mut descriptors);
             }
+            let references = thread_references(&headers);
             items.push(json!({"address":self.address,"folder":folder,"version":version,"uid":uid,
                 "date":date,"subject":subject,"sender":headers.get_first_value("From").unwrap_or_default(),
                 "recipient":headers.get_first_value("To").unwrap_or_default(),
                 "message_id":headers.get_first_value("Message-ID").unwrap_or_default(),
-                "thread":headers.get_first_value("References").or_else(||headers.get_first_value("In-Reply-To")).unwrap_or_default().split_whitespace().next().unwrap_or(""),
+                "thread":references.first(),"references":references,
                 "unread":!record.flags().contains(&Flag::Seen),
                 "attachment":descriptors.iter().any(|part|part.attachment.is_some())}));
         }
@@ -495,7 +523,7 @@ impl MailClient {
                 let mut preview = Vec::new();
                 if let Ok((headers, _)) = mailparse::parse_headers(headers) {
                     for header in headers.iter().filter(|header| {
-                        ["Reply-To", "From", "To", "Subject", "Message-ID"]
+                        ["Reply-To", "From", "To", "Subject", "Message-ID", "References", "In-Reply-To"]
                             .iter()
                             .any(|name| header.get_key_ref().eq_ignore_ascii_case(name))
                     }) {
@@ -593,13 +621,7 @@ impl MailClient {
         self.smtp()?.send(&message)?;
         if self.name != "Gmail" {
             let copy = (|| -> Result<()> {
-                let sent = self.folders()?.into_iter().find(|folder| {
-                    folder["flags"]
-                        .as_array()
-                        .is_some_and(|flags| flags.iter().any(|flag| flag == "\\sent"))
-                        || ["sent", "отправленные"]
-                            .contains(&text(folder, "label").to_lowercase().as_str())
-                });
+                let sent = self.folders()?.into_iter().find(is_sent_folder);
                 if let Some(sent) = sent {
                     let mut session = self.imap()?;
                     session.append_with_flags(
@@ -639,9 +661,12 @@ pub fn outgoing(address: &str, draft: &Value, files: Vec<(String, Vec<u8>)>) -> 
             recipient.addr.parse()?,
         ));
     }
-    if !text(draft, "reply_to").is_empty() {
-        let reply = text(draft, "reply_to").to_owned();
-        message = message.in_reply_to(reply.clone()).references(reply);
+    if let Some(reply) = message_ids(text(draft, "reply_to")).into_iter().next() {
+        let mut references = message_ids(text(draft,"references"));
+        references.retain(|id| id != &reply);
+        if references.len() == 100 { references.remove(1); }
+        references.push(reply.clone());
+        message = message.in_reply_to(reply).references(references.join(" "));
     }
     for field in ["cc","bcc"] {
         let value = text(draft,field).trim();
@@ -735,64 +760,77 @@ pub fn plain(raw: &[u8]) -> Result<String> {
     Ok(String::new())
 }
 
-pub fn seed(store: &crate::store::Store) -> Result<()> {
-    let demo = [
-        ("student@mail.ru", PROVIDERS[0]),
-        ("student@ya.ru", PROVIDERS[1]),
-        ("student@gmail.com", PROVIDERS[2]),
-    ];
-    for (address, provider) in demo {
-        let mut folders = vec![
+pub fn demo_folders() -> Vec<Value> {
+    vec![
             json!({"name":"INBOX","label":"Входящие","flags":[],"delimiter":"/"}),
             json!({"name":"Sent","label":"Отправленные","flags":["\\sent"],"delimiter":"/"}),
             json!({"name":"Trash","label":"Корзина","flags":["\\trash"],"delimiter":"/"}),
-        ];
-        if provider == PROVIDERS[1] {
-            folders.extend(
-                ["Учёба/Диплом", "Учёба/Материалы"]
-                    .map(|name| json!({"name":name,"label":name,"flags":[],"delimiter":"/"})),
-            );
-        }
-        store.account(address, provider, &folders, "password")?;
+            json!({"name":"Archive","label":"Архив","flags":["\\archive"],"delimiter":"/"}),
+        ]
+}
+
+pub fn seed(store: &crate::store::Store) -> Result<()> {
+    for (address, provider,label) in [
+        ("work@example.test", PROVIDERS[0],"Работа"),
+        ("study@example.test", PROVIDERS[1],"Учёба"),
+        ("personal@example.test", PROVIDERS[2],"Личное"),
+    ] {
+        store.account(address,provider,&demo_folders(),"password")?;
+        store.set(&format!("label:{address}"),&json!(label))?;
+        store.set(&format!("sync:{address}"),&json!({"lastSuccess":now()}))?;
     }
+    let first = json!({"recipient":"anna@example.test","subject":"Согласование макета",
+        "body":"Анна, привет! Посмотри, пожалуйста, первый экран и настройки. Соберём замечания до пятницы."});
+    let raw = outgoing("work@example.test",&first,Vec::new())?.formatted();
+    let (headers,_) = mailparse::parse_headers(&raw)?;
+    let first_id = headers.get_first_value("Message-ID").unwrap_or_default();
+    store.demo_sent(json!({"address":"work@example.test","folder":"Sent","version":1,"date":now()-7200,
+        "sender":"work@example.test","recipient":"anna@example.test","subject":"Согласование макета",
+        "message_id":first_id,"unread":false,"attachment":false}),&raw)?;
+    let personal = json!({"recipient":"lera@example.test","subject":"Встреча в субботу","body":"Лера, буду к одиннадцати."});
+    let raw = outgoing("personal@example.test",&personal,Vec::new())?.formatted();
+    let (headers,_) = mailparse::parse_headers(&raw)?;
+    store.demo_sent(json!({"address":"personal@example.test","folder":"Sent","version":1,"date":now()-8500,
+        "sender":"personal@example.test","recipient":"lera@example.test","subject":"Встреча в субботу",
+        "message_id":headers.get_first_value("Message-ID"),"unread":false,"attachment":false}),&raw)?;
     let examples = [
         (
-            "student@ya.ru",
-            "Деканат",
-            "office@example.org",
-            "Расписание консультаций",
-            "Добрый день!\n\nКонсультация по дипломным проектам пройдёт в четверг в 15:00, в аудитории 314.\n\nВозьмите описание проекта и вопросы к руководителю.",
+            "work@example.test",
+            "Анна Белова",
+            "anna@example.test",
+            "Согласование макета",
+            "Привет!\n\nСобрала замечания после ревью. В приложении список правок для первого экрана и страницы настроек.\n\nПодтверди, пожалуйста, что берём этот вариант на пятничный показ. Если что-то поменяется, напиши до 16:00.\n\nАнна",
         ),
         (
-            "student@mail.ru",
-            "Библиотека",
-            "books@example.org",
-            "Книга доступна для выдачи",
-            "Книгу можно забрать на стойке выдачи до пятницы.",
+            "personal@example.test",
+            "Лера Миронова",
+            "lera@example.test",
+            "Согласование макета",
+            "Посмотри приглашение к субботе. Если места хватит, добавлю адрес внизу.",
         ),
         (
-            "student@ya.ru",
+            "study@example.test",
             "Мария",
             "maria@example.org",
             "Материалы к встрече",
             "Проверьте дипломный договор перед встречей.",
         ),
         (
-            "student@mail.ru",
+            "personal@example.test",
             "Служба доставки",
             "orders@example.org",
             "Заказ поступил в пункт выдачи",
             "Срок хранения — семь дней.",
         ),
         (
-            "student@ya.ru",
+            "study@example.test",
             "Руководитель",
             "advisor@example.org",
             "Замечания к дипломному проекту",
             "Добавьте сценарий поиска письма по двум ящикам.",
         ),
         (
-            "student@gmail.com",
+            "personal@example.test",
             "Фотоклуб",
             "club@example.org",
             "Встреча в субботу",
@@ -803,20 +841,21 @@ pub fn seed(store: &crate::store::Store) -> Result<()> {
         let sender = format!("{name} <{from}>");
         let uid = 100 - index as i64;
         let message_id = format!("<demo-{index}@multipost.example>");
-        let draft = json!({"recipient":address,"subject":subject,"body":body});
+        let draft = json!({"recipient":address,"subject":subject,"body":body,"reply_to":if index==0 {first_id.as_str()} else {""}});
         let files = if index == 0 {
             vec![(
-                "Расписание.txt".into(),
-                "Четверг, 15:00 — аудитория 314".as_bytes().to_vec(),
+                "Правки после ревью.txt".into(),
+                "Первый экран: уточнить подпись ящика. Настройки: добавить подсказку к подключению.".as_bytes().to_vec(),
             )]
         } else {
             Vec::new()
         };
         let raw = outgoing(&sender, &draft, files)?.formatted();
-        let item = json!({"address":address,"folder":"INBOX","version":1,"uid":uid,"date":now() - 1900 * index as i64,
-            "sender":sender,"recipient":address,"subject":subject,"message_id":message_id,"unread":index < 2,"attachment":index == 0});
+        let item = json!({"address":address,"folder":"INBOX","version":1,"uid":uid,"date":now() - [0,1500,3300,90000,92000,178000][index],
+            "sender":sender,"recipient":address,"subject":subject,"message_id":message_id,"thread":draft["reply_to"],"unread":index < 2,"attachment":index == 0});
         store.remember(address, "INBOX", 1, &[item.clone()])?;
         store.save_raw(&crate::store::id(&item), &raw)?;
+        if index==4 {store.set_queued(address,&crate::store::fingerprint(&item),true)?;}
     }
     Ok(())
 }

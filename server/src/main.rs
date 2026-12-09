@@ -237,7 +237,7 @@ async fn main() -> Result<()> {
         bail!("Нет сборки React. Выполните npm --prefix frontend run build.");
     }
     let database = args.data_dir.join(if args.demo {
-        "web-demo.sqlite3"
+        "x-mail-demo.sqlite3"
     } else {
         "mail.sqlite3"
     });
