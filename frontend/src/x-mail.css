@@ -214,7 +214,7 @@
 #app .conversation-summary[aria-expanded=true]>[data-icon]:last-child{rotate:180deg}
 #app .conversation-message-body{border-top:1px solid var(--x-rule);padding:12px 13px 10px}
 #app .conversation-addresses{color:var(--x-subtle);font-size:12px;margin:0 0 9px;overflow-wrap:anywhere}
-#app .conversation-message-body .mail-html{height:min(410px,55vh)}
+#app .conversation-message-body .letter-body{color:inherit;background:transparent;line-height:1.55}
 #app .conversation-actions{display:flex;gap:5px;flex-wrap:wrap;margin-top:8px}
 #app .conversation-actions .button{font-size:12px}
 #app .conversation-reply{margin-top:15px;padding-top:10px;border-top:1px solid var(--x-rule)}
@@ -223,3 +223,71 @@
 #app .editor.inline-reply h2{font-size:19px;margin:0 0 8px}
 #app .editor.inline-reply textarea{min-height:105px;height:clamp(115px,20vh,225px)}
 @media(max-width:850px){#app .conversation-summary time{max-width:85px;text-align:right}#app .conversation-header{align-items:flex-start}}
+
+.calendar-form .calendar-pair{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));align-items:end;gap:12px}
+.calendar-form [hidden]{display:none}
+.calendar-form .calendar-toggle{display:flex;align-items:center;gap:8px;min-height:37px;cursor:pointer}
+.calendar-toggle input{accent-color:var(--accent);width:16px;height:16px}
+.calendar-form .field textarea{min-height:70px}
+.calendar-form .dialog-note{margin:0;overflow-wrap:anywhere;line-height:1.45}
+.calendar-form .controls{justify-content:flex-end}
+.calendar-event{flex-wrap:wrap}
+.calendar-event>div:first-child{flex-basis:240px}
+.calendar-event>.controls{flex:0 1 auto;flex-wrap:wrap}
+.calendar-event .calendar-source{max-width:100%;color:var(--accent)}
+.calendar-source span{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+
+#app .provider-code{flex:none;font:600 11px/1.3 Consolas,monospace;letter-spacing:.02em;color:var(--x-nav-muted)}
+#app .account-entry summary:hover .provider-code{color:inherit}
+#app .account-entry .account-count{flex:none;font-variant-numeric:tabular-nums}
+#app .tab-bar{display:flex;min-width:0;background:var(--x-list);border-bottom:1px solid var(--x-rule)}
+#app .tab-bar .tabs{flex:1;min-width:0;gap:2px;padding:0 6px;border:0;overflow-y:hidden}
+#app .tabs .tab{flex:0 1 232px;min-width:42px;max-width:245px;container-type:inline-size}
+#app .tabs .tab:is([data-key=inbox],[data-key=settings],[data-key=calendar]){flex-basis:118px}
+@container (width < 125px){
+  #app .tabs .tab-name [data-icon]{display:none}
+}
+@container (width < 85px){
+  #app .tabs .tab-name{padding-inline:4px;justify-content:center}
+  #app .tabs .tab-close{position:absolute;right:0;background:var(--x-list);visibility:hidden}
+  #app .tabs .tab:is(:hover,:focus-within) .tab-close{visibility:visible}
+}
+#app .tabs .tab-name{flex:1 1 auto;max-width:215px;padding-inline:7px;gap:5px;text-align:left}
+#app .tabs .tab-close{flex:none;margin-right:2px}
+#app .tabs .tab:hover,#app #tab-picker:hover{background:var(--hover)}
+#app #tab-picker{width:34px;flex:none;color:var(--x-subtle);border-left:1px solid var(--x-rule)}
+#app #tab-picker[hidden]{display:none}
+#app #tab-picker svg{width:15px;height:15px}
+.palette-choice.tab-choice{height:auto;min-height:36px;display:grid;grid-template-columns:minmax(0,1fr);gap:3px;padding:8px 10px}
+.palette-choice.tab-choice small{white-space:normal;overflow-wrap:anywhere}
+#notices{position:relative}
+#notices:not([data-count="0"])::after{content:attr(data-count);position:absolute;top:-3px;right:-3px;background:var(--x-brand);color:var(--x-nav);min-width:16px;border-radius:10px;font:700 11px/16px "Segoe UI",sans-serif}
+#notice-toast{position:fixed;z-index:15;right:16px;bottom:36px;width:min(330px,90vw);text-align:left;background:var(--panel);border:1px solid var(--line);border-left:3px solid var(--accent);border-radius:9px;box-shadow:0 6px 24px #0002;padding:14px;color:var(--text);overflow-wrap:anywhere}
+#notice-toast small{display:block;color:var(--muted);margin-top:4px}
+.notice-list{overflow:auto;max-height:48vh;margin:12px 0}
+.notice-row{display:grid;width:100%;grid-template-columns:minmax(0,1fr) auto;gap:4px 10px;padding:12px 8px;text-align:left;border-bottom:1px solid var(--line);overflow-wrap:anywhere}
+.notice-row:hover{background:var(--hover)}
+.notice-row time,.notice-row small{color:var(--muted);font-size:12px}
+.notice-row small{grid-column:1/-1}
+#app .rail .icon-btn[hidden]{display:none}
+.module-row{display:flex;align-items:center;gap:14px;padding:18px 4px;cursor:pointer;border-bottom:1px solid var(--line)}
+.module-row>span:nth-child(2){flex:1}
+.module-row small{display:block;color:var(--muted);margin-top:5px;line-height:1.55}
+.module-row [data-icon]{color:var(--accent)}
+.module-row input[type=checkbox]{width:17px;height:17px;accent-color:var(--accent)}
+.event-suggestions{display:flex;flex-wrap:wrap;gap:4px;padding:8px 10px;background:var(--selection);border-radius:8px;max-height:160px;overflow:auto}
+.event-suggestions button[aria-pressed=true]{box-shadow:inset 0 0 0 1px var(--accent);background:var(--panel)}
+.event-suggestions small{width:100%;color:var(--mid)}
+.event-suggestions button{font-weight:600}
+.calendar-form .field textarea{min-height:54px}
+#app .account-entry>.tree-account>summary.tree-line{display:grid;grid-template-columns:12px 37px minmax(0,1fr) max-content;gap:6px;align-items:center}
+#app .account-entry .provider-code{justify-self:start;letter-spacing:0}
+#app .account-entry .account-count{margin:0;text-align:right;padding:0 3px}
+#app .account-entry>.tree-action{top:5px}
+#app .show-original{margin-top:8px;color:var(--accent);font-size:12px}
+#app .conversation-message-body .mail-html{height:min(410px,55vh)}
+.notice-account{display:flex;flex-wrap:wrap;gap:12px;align-items:center;padding:16px 0;border-bottom:1px solid var(--line)}
+.notice-account strong{flex:1 1 190px;overflow-wrap:anywhere}
+.notice-account label{display:flex;align-items:center;gap:7px;cursor:pointer}
+.notice-account input{accent-color:var(--accent)}
+.sent-copy{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px;margin:10px 0;padding:10px 12px;background:var(--selection);border-radius:8px;color:var(--text);font-size:13px}

@@ -8,17 +8,33 @@ const imageType = attachment => {
   return {png:"image/png",jpg:"image/jpeg",jpeg:"image/jpeg",gif:"image/gif",webp:"image/webp",avif:"image/avif",bmp:"image/bmp"}[extension];
 };
 
-export function MailBody({view,fetchAttachment}) {
+export function MailBody({view,fetchAttachment,conversation=false}) {
+  const [original,setOriginal]=useState(false);
+  if (!conversation) return <OriginalBody view={view} fetchAttachment={fetchAttachment}/>;
+  const {data}=view;
+  const hasImages=(data.attachments || data.files.map(name=>({name}))).some(imageType);
+  return <>
+    {original ? <OriginalBody view={view} fetchAttachment={fetchAttachment} requested/> :
+      <div className="letter-body">{data.body || (hasImages ? "В письме есть изображения" : "Письмо без текста")}</div>}
+    {(data.html || hasImages) && <button type="button" className="button quiet show-original"
+      aria-pressed={original} title={original ? "Вернуться к тексту" : "Внешние изображения могут сообщить отправителю об открытии письма"}
+      onClick={()=>setOriginal(!original)}>
+      {original ? "Вернуться к тексту" : data.html ? "Загрузить оригинал с изображениями" : "Показать изображения"}
+    </button>}
+  </>;
+}
+
+function OriginalBody({view,fetchAttachment,requested=false}) {
   const {data} = view;
   const [images,setImages] = useState({});
   const [failed,setFailed] = useState([]);
-  const [remote,setRemote] = useState(false);
+  const [remote,setRemote] = useState(requested);
   const [plain,setPlain] = useState(false);
   const attachments = data.attachments || data.files.map(name => ({name}));
   const identity = JSON.stringify([view.item.address,view.item.folder,view.item.version,view.item.uid]);
   useEffect(() => {
     let cancelled = false;
-    setImages({});setFailed([]);setRemote(false);setPlain(false);
+    setImages({});setFailed([]);setRemote(requested);setPlain(false);
     const candidates = attachments.map((part,index)=>({part,index})).filter(({part})=>imageType(part)).slice(0,12);
     let next = 0;
     async function worker() {
@@ -78,15 +94,15 @@ export function MailBody({view,fetchAttachment}) {
     const source = "<!doctype html>" + doc.documentElement.outerHTML;
     return {source,blockedImages};
   },[data.html,images,remote]);
-  const previews = attachments.map((part,index)=>({part,index})).filter(({part})=>imageType(part) && !part.cid);
+  const previews = attachments.map((part,index)=>({part,index})).filter(({part})=>imageType(part) && (plain || !data.html || !part.cid));
   return <section className="mail-content">
-    {data.html && <div className="mail-display-options">
+    {!requested && data.html && <div className="mail-display-options">
       <button className="button quiet" onClick={()=>setPlain(value=>!value)}>{plain ? "Показать оформление" : "Показать текст"}</button>
       {html.blockedImages > 0 && !plain && <button className="button quiet" onClick={()=>setRemote(true)}>Загрузить внешние изображения</button>}
     </div>}
     {data.html && !plain
       ? <iframe className="mail-html" title="Содержимое письма" sandbox="allow-popups allow-popups-to-escape-sandbox" referrerPolicy="no-referrer" srcDoc={html.source}/>
-      : <div className="letter-body">{data.body || "Письмо без текста"}</div>}
+      : <div className="letter-body">{data.body || (previews.length ? "" : "Письмо без текста")}</div>}
     {!!previews.length && <div className="image-attachments">{previews.map(({part,index})=><figure key={index}>
       {images[index] ? <img src={images[index]} alt={part.name} onError={() => { setImages(current => { const next = {...current}; delete next[index]; return next; }); setFailed(current=>[...current,index]); }}/> : <p>{failed.includes(index) ? "Не удалось показать изображение. Его можно скачать ниже." : index >= 12 ? "Изображение доступно для скачивания ниже." : "Загрузка изображения…"}</p>}
       <figcaption>{part.name}</figcaption>

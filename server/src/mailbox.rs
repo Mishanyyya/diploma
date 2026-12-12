@@ -15,17 +15,102 @@ use std::{
 const SERVICE: &str = "Multipost.Mail";
 type Pair = (String, String);
 
+fn thread_ids(item:&Value) -> Vec<String> {
+    let mut ids = mail::message_ids(text(item,"message_id"));
+    for pointer in std::iter::once(text(item,"thread")).chain(item["references"].as_array().into_iter()
+        .flatten().filter_map(Value::as_str)) {
+        ids.extend(mail::message_ids(pointer));
+    }
+    ids
+}
+
+// Inspect the whole chain before narrowing it to search/filter matches.
+fn mark_dialogues(items:&mut [Value]) {
+    let mut index=HashMap::<Pair,Vec<usize>>::new();
+    for (i,item) in items.iter().enumerate() {
+        for token in thread_ids(item) {
+            index.entry((text(item,"address").to_owned(),token)).or_default().push(i);
+        }
+    }
+    let mut visited=vec![false;items.len()];
+    for start in 0..items.len() {
+        if visited[start] {continue;}
+        let address=text(&items[start],"address").to_owned();
+        let mut stack=vec![start];
+        let mut group=Vec::new();
+        let mut distinct=HashSet::new();
+        while let Some(i)=stack.pop() {
+            if visited[i] {continue;}
+            visited[i]=true;
+            group.push(i);
+            distinct.insert(fingerprint(&items[i]));
+            for token in thread_ids(&items[i]) {
+                if let Some(others)=index.remove(&(address.clone(),token)) {stack.extend(others);}
+            }
+        }
+        if distinct.len()>=2 {
+            for i in group {items[i]["dialogue"]=json!(start);}
+        }
+    }
+}
+
 pub struct Mailbox {
     pub store: Store,
     pub demo: bool,
     pub csrf: String,
     oauth: OAuth,
     cursors: Mutex<HashMap<Pair, Option<i64>>>,
+    copy_lock: Mutex<()>,
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dialogues_count_distinct_messages_not_senders() {
+        let mut items=vec![
+            json!({"address":"a","message_id":"<one@test>","sender":"same"}),
+            json!({"address":"a","message_id":"<two@test>","sender":"same","references":["<one@test>"]}),
+            json!({"address":"b","message_id":"<one@test>"}),
+            json!({"address":"a","message_id":"<single@test>","thread":"<missing@test>"}),
+            json!({"address":"a","message_id":"<single@test>","folder":"Sent"}),
+        ];
+        mark_dialogues(&mut items);
+        assert_eq!(items[0]["dialogue"],0);
+        assert_eq!(items[1]["dialogue"],0);
+        assert!(items[2..].iter().all(|i|i["dialogue"].is_null()));
+    }
+
+    #[test]
+    fn local_copy_survives_until_sent_sync() -> Result<()> {
+        let path=std::env::temp_dir().join(format!("xmail-{}.sqlite3",uuid::Uuid::new_v4()));
+        let app=Mailbox::new(Store::open(&path)?,true)?;
+        let address="work@example.test";
+        let inbox=app.execute("messages",&json!({"address":address}))?;
+        let parent=&inbox["items"][0];
+        let raw=mail::outgoing(address,&json!({"recipient":"anna@example.test","subject":"Re: Тест","body":"Ответ сохранён"}),vec![])?.formatted();
+        let item=json!({"address":address,"folder":"Sent","date":crate::store::now(),"sender":address,"recipient":"anna@example.test",
+            "subject":"Re: Тест","message_id":"<local-copy@example.test>","thread":parent["message_id"],"unread":false});
+        app.store.local_sent(item.clone(),&raw)?;
+        let scope=json!({"sent":true,"address":address});
+        let list=app.execute("messages",&scope)?;
+        let copy=&list["items"][0];
+        assert_eq!(copy["localSent"],true);
+        assert!(copy["uid"].as_i64().unwrap().abs() < (1_i64<<53));
+        assert!(app.conversation(&json!({"id":id(parent)}))?["items"].as_array().unwrap().iter().any(|r|r["localSent"]==true));
+        app.store.trim(None)?;
+        assert!(app.letter(&json!({"id":id(copy)}))?["body"].as_str().unwrap().contains("Ответ сохранён"));
+        let mut confirmed=item;
+        confirmed["version"]=json!(12);
+        confirmed["uid"]=json!(42);
+        app.store.remember(address,"Sent",12,&[confirmed])?;
+        let synced=app.execute("messages",&scope)?;
+        assert_eq!(synced["items"].as_array().unwrap().len(),1);
+        assert_eq!(synced["items"][0]["uid"],42);
+        std::fs::remove_file(path)?;
+        Ok(())
+    }
 
     #[test]
     fn demo_keeps_mail_actions_and_drafts_in_rust() -> Result<()> {
@@ -37,6 +122,16 @@ mod tests {
             let inbox = app.execute("messages", &json!({}))?;
             let rows = inbox["items"].as_array().context("Expected inbox rows")?;
             assert_eq!(rows.len(), 6);
+            let dialogues=app.execute("messages",&json!({"dialogues":true}))?;
+            assert_eq!(dialogues["items"].as_array().unwrap().len(),2);
+            assert_eq!(dialogues["items"][0]["dialogue"],dialogues["items"][1]["dialogue"]);
+            assert_eq!(app.execute("messages",&json!({"spam":true}))?["items"].as_array().unwrap().len(),2);
+            assert_eq!(app.execute("messages",&json!({"spam":true,"address":"personal@example.test"}))?["items"][0]["folder"],"Junk");
+            assert_eq!(app.execute("search",&json!({"spam":true,"query":"опросе"}))?["items"].as_array().unwrap().len(),1);
+            assert_eq!(app.execute("search",&json!({"spam":true,"query":"макета"}))?["items"],json!([]));
+            let folders=[json!({"name":"[Gmail]/Спам"}),json!({"name":"Filtrés","flags":["\\Junk"]})];
+            assert_eq!(mail::spam_folder(&folders),Some(&folders[1]));
+            assert_eq!(mail::spam_folder(&folders[..1]),Some(&folders[0]));
             assert_eq!(app.execute("messages",&json!({"sent":true}))?["items"].as_array().unwrap().len(),2);
             assert_eq!(app.execute("messages",&json!({"sent":true,"address":"personal@example.test"}))?["items"].as_array().unwrap().len(),1);
             app.execute("category",&json!({"name":"Люди","people":["Анна <ANNA@example.test>","lera@example.test"]}))?;
@@ -152,6 +247,7 @@ impl Mailbox {
             csrf: uuid::Uuid::new_v4().to_string(),
             oauth: OAuth::new(),
             cursors: Mutex::new(HashMap::new()),
+            copy_lock: Mutex::new(()),
         })
     }
 
@@ -233,7 +329,12 @@ impl Mailbox {
             .filter(|address| selected.is_empty() || *address == selected)
         {
             let folders = self.store.folders(address)?;
-            if scope["sent"]==true {
+            if scope["spam"]==true {
+                if let Some(spam) = mail::spam_folder(&folders) {
+                    pairs.push((address.clone(),text(spam,"name").to_owned()));
+                }
+            } else if scope["sent"]==true || scope["dialogues"]==true {
+                if scope["dialogues"]==true { pairs.push((address.clone(),"INBOX".into())); }
                 if let Some(sent) = folders.iter().find(|folder|folder["flags"].as_array().is_some_and(|flags|flags.iter().any(|flag|flag=="\\sent")))
                     .or_else(||folders.iter().find(|folder|mail::is_sent_folder(folder))) {
                     pairs.push((address.clone(),text(sent,"name").to_owned()));
@@ -272,7 +373,12 @@ impl Mailbox {
     fn messages(&self, scope: &Value, remote: &HashSet<String>) -> Result<Value> {
         let query = text(scope, "query").trim().to_lowercase();
         let category = text(scope, "category");
-        let pairs = self.pairs(scope, !query.is_empty())?;
+        let mut pairs = self.pairs(scope, !query.is_empty())?;
+        if scope["sent"]==true || scope["dialogues"]==true {
+            for address in self.store.accounts()?.keys().filter(|a|text(scope,"address").is_empty() || *a==text(scope,"address")) {
+                pairs.push((address.clone(),String::new()));
+            }
+        }
         let words = if category.is_empty() { Vec::new() } else { self.subject_words(category)? };
         let scoped = if category.is_empty() { None } else { self.store.scoped_subject_rules()?.remove(category) };
         let people = if category.is_empty() { None } else { self.store.people_rules(Some(category))?.remove(category) };
@@ -286,7 +392,12 @@ impl Mailbox {
         let mut result = Vec::new();
         let mut seen = HashSet::new();
         let queue = self.store.queued()?;
-        for mut item in self.store.messages(&pairs)? {
+        let mut items=self.store.messages(&pairs)?;
+        if scope["dialogues"]==true {
+            mark_dialogues(&mut items);
+            items.retain(|item|item["dialogue"].is_number());
+        }
+        for mut item in items {
             let key = (text(&item, "address").to_owned(), fingerprint(&item));
             let flagged = queue.contains(&key);
             if scope["queue"]==true && !flagged { continue; }
@@ -322,7 +433,7 @@ impl Mailbox {
         let more = !self.demo
             && pairs
                 .iter()
-                .any(|pair| cursors.get(pair).is_none_or(Option::is_some));
+                .any(|pair| !pair.1.is_empty() && cursors.get(pair).is_none_or(Option::is_some));
         Ok(json!({"items":result,"more":more}))
     }
 
@@ -437,7 +548,7 @@ impl Mailbox {
     fn raw(&self, item: &Value) -> Result<(Vec<u8>,bool)> {
         let key = id(item);
         if let Some(raw) = self.store.raw(&key)? {
-            if self.demo || raw.starts_with(b"X-Multipost-Preview: 2\r\n") {
+            if self.demo || item["localSent"]==true || raw.starts_with(b"X-Multipost-Preview: 2\r\n") {
                 return Ok((raw,true));
             }
         }
@@ -527,14 +638,7 @@ impl Mailbox {
             }
         }
         let entries = self.store.account_messages(address)?;
-        let ids = |item:&Value| {
-            let mut ids = mail::message_ids(text(item,"message_id"));
-            for pointer in std::iter::once(text(item,"thread")).chain(item["references"].as_array().into_iter()
-                .flatten().filter_map(Value::as_str)) {
-                ids.extend(mail::message_ids(pointer));
-            }
-            ids
-        };
+        let ids = thread_ids;
         let mut by_id = HashMap::<String,Vec<usize>>::new();
         for (index,item) in entries.iter().enumerate() {
             for id in ids(item) { by_id.entry(id).or_default().push(index); }
@@ -622,12 +726,31 @@ impl Mailbox {
             self.store.demo_sent(json!({"address":address,"folder":"Sent","version":1,"date":crate::store::now(),
                 "sender":address,"recipient":text(draft,"recipient"),"subject":text(draft,"subject"),
                 "message_id":headers.get_first_value("Message-ID"),"thread":references.first(),"references":references,"unread":false,"attachment":attachment}),&raw)?;
-            "Демо: письмо сохранено в «Отправленных»."
+            "Демо: письмо сохранено в «Отправленных».".to_string()
         } else {
             let client = self.client(address)?;
-            mail::outgoing(address,draft,files.clone())?;
+            let attachment=!files.is_empty();
+            let outgoing=mail::outgoing(address,draft,files)?;
+            let raw=outgoing.formatted();
+            let (headers,_)=mailparse::parse_headers(&raw)?;
+            let references=mail::thread_references(&headers);
+            let folder=self.pairs(&json!({"address":address,"sent":true}),false)?.into_iter().next().map(|p|p.1).unwrap_or_default();
+            let message_id=headers.get_first_value("Message-ID").context("Отсутствует идентификатор письма.")?;
+            let item=json!({"address":address,"folder":folder,"date":crate::store::now(),
+                "sender":address,"recipient":text(draft,"recipient"),"subject":text(draft,"subject"),
+                "message_id":message_id,"thread":references.first(),"references":references,"unread":false,"attachment":attachment});
             if let Some(token) = draft["send_token"].as_str() { self.store.reserve_send(uuid::Uuid::parse_str(token)?)?; }
-            client.send(draft, files).context("Доставка не подтверждена. Перед повтором проверьте папку «Отправленные»")?
+            client.deliver(&outgoing).context("Доставка не подтверждена. Перед повтором проверьте папку «Отправленные»")?;
+            let _guard=self.copy_lock.lock().unwrap_or_else(|e|e.into_inner());
+            let local=self.store.local_sent(item,&raw);
+            let remote=client.save_sent_copy(&folder,&raw,&message_id,false);
+            if local.is_err() && remote.is_err() {
+                return Ok(json!({"message":"Письмо отправлено. Копии сохранить не удалось. Черновик оставлен для восстановления. Не отправляйте его повторно."}));
+            }
+            match remote {
+                Ok(())=>"Письмо отправлено.".to_owned(),
+                Err(error)=>format!("Письмо отправлено. Копия сохранена локально в «Отправленных». {error}"),
+            }
         };
         if let Some(key) = params["key"].as_i64() {
             self.store.remove_draft(key)?;
@@ -638,8 +761,28 @@ impl Mailbox {
         Ok(json!({"message":message}))
     }
 
+    fn retry_sent_copy(&self, params:&Value) -> Result<Value> {
+        let _guard=self.copy_lock.lock().map_err(|_|anyhow!("Сохранение недоступно."))?;
+        let item=self.store.message(&params["id"])?;
+        ensure!(item["localSent"]==true && !self.demo,"Локальная копия не найдена.");
+        let address=text(&item,"address");
+        let raw=self.store.raw(&id(&item))?.context("Нет локальной копии письма.")?;
+        let client=self.client(address)?;
+        let folder=self.pairs(&json!({"address":address,"sent":true}),false)?
+            .into_iter().next().context("Обновите список папок ящика.")?.1;
+        client.save_sent_copy(&folder,&raw,text(&item,"message_id"),true)?;
+        if let Ok((version,items))=client.page(&folder,None) {
+            self.remember(address,&folder,version,&items)?;
+            if items.iter().any(|entry|entry["message_id"]==item["message_id"]) {
+                self.store.forget(&id(&item))?;
+            }
+        }
+        Ok(json!({"message":"Копия сохранена на сервере. Письмо повторно не отправлялось."}))
+    }
+
     fn edit_letter(&self, action: &str, params: &Value) -> Result<Option<Value>> {
         let item = self.store.message(&params["id"])?;
+        ensure!(item["localSent"]!=true || !matches!(action,"seen"|"move"),"Сначала синхронизируйте копию в «Отправленных».");
         let address = text(&item, "address");
         match action {
             "queue" => self.store.set_queued(address,&fingerprint(&item),params["flagged"]==true)?,
@@ -869,6 +1012,7 @@ impl Mailbox {
             "sync" => return self.sync(params),
             "letter" => return self.letter(params),
             "conversation" => return self.conversation(params),
+            "retry-sent-copy" => return self.retry_sent_copy(params),
             "connect" => return self.connect(params),
             "demo-reset" if self.demo => self.store.reset_demo()?,
             "demo-connection" if self.demo => {

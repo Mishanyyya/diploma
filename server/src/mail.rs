@@ -150,6 +150,27 @@ pub fn sender(header: &str) -> String {
         .unwrap_or_default()
 }
 
+pub fn spam_folder(folders: &[Value]) -> Option<&Value> {
+    folders.iter().find(|folder| {
+        folder["flags"].as_array().is_some_and(|flags| flags.iter().any(|flag| {
+            let flag = flag.as_str().unwrap_or_default().trim_start_matches('\\');
+            flag.eq_ignore_ascii_case("junk") || flag.eq_ignore_ascii_case("spam")
+        }))
+    }).or_else(|| folders.iter().find(|folder| {
+        let delimiter = text(folder, "delimiter");
+        [text(folder,"label"),text(folder,"name")].into_iter().any(|value| {
+            let leaf = if delimiter.is_empty() {
+                value.rsplit(['/', '\\']).next().unwrap_or(value)
+            } else {
+                value.rsplit(delimiter).next().unwrap_or(value)
+            };
+            matches!(leaf.trim().to_lowercase().as_str(),
+                "спам" | "нежелательная почта" | "нежелательные" | "spam" | "junk" |
+                "junk mail" | "junk email" | "junk e-mail" | "bulk mail" | "bulk")
+        })
+    }))
+}
+
 pub fn is_sent_folder(folder: &Value) -> bool {
     folder["flags"].as_array().is_some_and(|flags| flags.iter().any(|flag| flag == "\\sent"))
         || [text(folder,"label"),text(folder,"name")].into_iter().any(|value|{
@@ -616,27 +637,25 @@ impl MailClient {
         Ok(())
     }
 
-    pub fn send(&self, draft: &Value, files: Vec<(String, Vec<u8>)>) -> Result<&'static str> {
-        let message = outgoing(&self.address, draft, files)?;
-        self.smtp()?.send(&message)?;
-        if self.name != "Gmail" {
-            let copy = (|| -> Result<()> {
-                let sent = self.folders()?.into_iter().find(is_sent_folder);
-                if let Some(sent) = sent {
-                    let mut session = self.imap()?;
-                    session.append_with_flags(
-                        text(&sent, "name"),
-                        &message.formatted(),
-                        &[Flag::Seen],
-                    )?;
-                }
-                Ok(())
-            })();
-            if copy.is_err() {
-                return Ok("Письмо отправлено. Копию в «Отправленных» сохранить не удалось.");
-            }
+    pub fn deliver(&self, message: &Message) -> Result<()> {
+        self.smtp()?.send(message)?;
+        Ok(())
+    }
+
+    pub fn save_sent_copy(&self, folder:&str, raw:&[u8], message_id:&str, retry:bool) -> Result<()> {
+        if self.name=="Gmail" && !retry { return Ok(()); }
+        ensure!(!folder.is_empty(),"Папка «Отправленные» не найдена.");
+        ensure!(!folder.contains(['\r','\n','"','\\']),"Некорректное имя папки.");
+        let mut session=self.imap()?;
+        if retry {
+            ensure!(!message_id.is_empty() && !message_id.contains(['\r','\n','"','\\']),"Не удалось проверить идентификатор письма.");
+            session.examine(folder)?;
+            let query=format!("HEADER Message-ID \"{message_id}\"");
+            if !session.uid_search(query)?.is_empty() {return Ok(());}
         }
-        Ok("Письмо отправлено.")
+        session.append_with_flags(folder,raw,&[Flag::Seen])
+            .context("Сервер IMAP не подтвердил запись в «Отправленные».")?;
+        Ok(())
     }
 }
 
@@ -764,6 +783,7 @@ pub fn demo_folders() -> Vec<Value> {
     vec![
             json!({"name":"INBOX","label":"Входящие","flags":[],"delimiter":"/"}),
             json!({"name":"Sent","label":"Отправленные","flags":["\\sent"],"delimiter":"/"}),
+            json!({"name":"Junk","label":"Спам","flags":["\\junk"],"delimiter":"/"}),
             json!({"name":"Trash","label":"Корзина","flags":["\\trash"],"delimiter":"/"}),
             json!({"name":"Archive","label":"Архив","flags":["\\archive"],"delimiter":"/"}),
         ]
@@ -856,6 +876,14 @@ pub fn seed(store: &crate::store::Store) -> Result<()> {
         store.remember(address, "INBOX", 1, &[item.clone()])?;
         store.save_raw(&crate::store::id(&item), &raw)?;
         if index==4 {store.set_queued(address,&crate::store::fingerprint(&item),true)?;}
+    }
+    for (address,subject) in [("work@example.test","Предложение для бизнеса"),("personal@example.test","Приз за участие в опросе")] {
+        let sender="promo@example.test";
+        let raw=outgoing(sender,&json!({"recipient":address,"subject":subject,"body":"Демонстрационное нежелательное письмо."}),vec![])?.formatted();
+        let item=json!({"address":address,"folder":"Junk","version":1,"uid":1,"date":now()-3600,
+            "sender":sender,"recipient":address,"subject":subject,"message_id":format!("spam-{address}"),"unread":true,"attachment":false});
+        store.remember(address,"Junk",1,std::slice::from_ref(&item))?;
+        store.save_raw(&crate::store::id(&item),&raw)?;
     }
     Ok(())
 }

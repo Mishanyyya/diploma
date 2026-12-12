@@ -1,9 +1,17 @@
 import { installTabMotion } from "./tab-motion.js";
-import { calendarView } from "./calendar.js";
+import { createNotices } from "./notices.js";
+import { extensions } from "./extensions.js";
+import { cachedImage, clearImages, imageBytes } from "./image-cache.js";
+import { calendarView, scheduleMail, focusDate, watchCalendar } from "./calendar.js";
 import { applyAppearance, appearanceEditor } from "./appearance.js";
 "use strict";
 
 export const icons = {
+  spam:'<path d="M8 3h8l5 5v8l-5 5H8l-5-5V8zM12 7v6M12 16v1"/>',
+  threads:'<path d="M5 4h12v10H9l-5 4V5zM10 17h6l4 4V8"/>',
+  clock:'<circle cx="12" cy="12" r="9"/><path d="M12 6v6l4 2"/>',
+  extensions:'<path d="M3 4h7v7H3zM3 14h7v7H3zM13 14h7v7h-7zM17 2l5 5-5 5-5-5z"/>',
+  bell:'<path d="M5 10a7 7 0 0 1 14 0c0 5 2 6 2 7H3c0-1 2-2 2-7M10 21h4"/>',
   flag:'<path d="M5 21V4m0 1c5-4 9 4 14 0v10c-5 4-9-4-14 0"/>',
   filter:'<path d="M4 6h16M7 12h10m-7 6h4"/><circle cx="7" cy="6" r="1"/><circle cx="15" cy="12" r="1"/>',
   clip:'<path d="m8 13 6-6a3 3 0 0 1 4 4l-8 8a4 4 0 0 1-6-6l8-8"/><path d="m8 13-1 1a1 1 0 0 0 2 2l7-7"/>',
@@ -45,6 +53,7 @@ if (!stored("design-v2",false)) {
 }
 const expanded = stored("expanded", {});
 let views;
+let notices;
 const app = {
   data: null, address: "", scope: {name:"Входящие"}, query: "", rows: [], drafts: [],
   tabs: [{key:"inbox", name:"Входящие"}], active: "inbox", selected: null, preview: null,
@@ -100,7 +109,7 @@ async function request(action, payload, binary = false) {
 
 function id(item) { return [item.address,item.folder,item.version,item.uid]; }
 function key(item) { return JSON.stringify(id(item)); }
-function parameters() { return {address:app.address, folder:app.scope.folder, sent:app.scope.sent, category:app.scope.category, queue:app.scope.queue, query:app.query}; }
+function parameters() { return {address:app.address, folder:app.scope.folder, sent:app.scope.sent, dialogues:app.scope.dialogues, spam:app.scope.spam, category:app.scope.category, queue:app.scope.queue, query:app.query}; }
 function shortDate(epoch) {
   if (!epoch) return "";
   const date = new Date(epoch * 1000);
@@ -116,7 +125,18 @@ function senderName(address) {
 function initial(name) { return name.trim().split(/\s+/).slice(0,2).map(word => word[0]).join("").toUpperCase(); }
 
 function saveView() { persist("view", preferences); }
+const modules=extensions(preferences,async(id,enabled)=>{
+  saveView();
+  if(id==="images" && !enabled) await clearImages();
+  if(id==="threads" && !enabled && app.scope.dialogues) app.scope={name:"Входящие",address:app.address};
+  applyView();
+  updateList();
+  updateSidebar();
+});
 function applyView() {
+  $("#threads").hidden=!modules.enabled("threads");
+  $("#threads").setAttribute("aria-pressed",String(app.active==="inbox" && !!app.scope.dialogues));
+  $("#extensions").setAttribute("aria-pressed",String(app.active==="settings" && settingsSection==="extensions"));
   document.documentElement.dataset.theme = preferences.theme;
   applyAppearance();
   document.documentElement.style.setProperty("--nav-width", preferences.navWidth + "px");
@@ -182,6 +202,7 @@ function showPinMenu(entry) {
 }
 function folderGlyph(folder) {
   if (folder.name === "INBOX") return "inbox";
+  if (folder.flags.some(flag=>/^\\?(junk|spam)$/i.test(flag)) || /(^|[/\\.])(спам|spam|junk|junk e-?mail|нежелательная почта)$/i.test(folder.label)) return "spam";
   for (const [flag, icon] of [["\\sent","send"],["\\trash","trash"],["\\drafts","file"],["\\archive","archive"]]) {
     if (folder.flags.includes(flag)) return icon;
   }
@@ -230,23 +251,18 @@ function setServiceVisible(provider,visible) {
   updateSidebar();
   if (settingsSection === "accounts" && app.active === "settings") renderReader();
 }
-function serviceMenu(provider) {
-  showPalette(provider,()=>[[provider,[
-    {label:"Скрыть из боковой панели",run:()=>setServiceVisible(provider,false)},
-    {label:"Настройки почтовых ящиков",run:()=>settingsTab("accounts")}
-  ]]]);
-}
 function accountMenu(account) {
   showPalette(account.label || account.address,()=>[["Ящик",[
     {label:"Переименовать ящик",run:()=>renameAccount(account)},
     {label:"Фильтры этого ящика",run:()=>accountRules(account.address)},
+    {label:"Скрыть все ящики сервиса «"+account.provider+"»",run:()=>setServiceVisible(account.provider,false)},
     {label:"Настройки почтовых ящиков",run:()=>settingsTab("accounts")}
   ]]]);
 }
 function updateSidebar() {
   const sidebar = $("#sidebar");
   if (views) return views.sidebar(sidebar,{
-    app, expanded, persist, changeScope, selectAccount, showPinMenu, folderGlyph, accountDialog, newCategory, hiddenServices,serviceMenu,accountMenu,
+    app, expanded, persist, changeScope, selectAccount, showPinMenu, folderGlyph, accountDialog, newCategory, hiddenServices,accountMenu,
     renameAccount,deleteCategory,openRules:()=>settingsTab("rules"), accountSettings:()=>settingsTab("accounts"),
   });
   sidebar.replaceChildren();
@@ -355,6 +371,7 @@ async function changeScope(scope, preserveSearch = false) {
   app.active = "inbox";
   app.mobileReading = false;
   app.selected = app.preview = null;
+  applyView();
   updateSidebar();
   renderTabs();
   renderReader();
@@ -388,12 +405,20 @@ function filtered() {
   const files = $("#with-files").getAttribute("aria-pressed") === "true";
   const days = Number($("#period").value);
   const oldest = days ? Date.now() / 1000 - days * 86400 : 0;
-  return app.rows.filter(item => {
+  const rows=app.rows.filter(item => {
     const date=new Date(item.date*1000).toLocaleDateString("sv-SE");
     return (!unread || item.unread) && (!files || item.attachment) && (!oldest || item.date >= oldest)
       && ["sender","recipient","folder"].every(k=>(item[k] || "").toLowerCase().includes(listFilter[k]))
       && (!listFilter.after || date>=listFilter.after) && (!listFilter.before || date<=listFilter.before);
   });
+  if (!app.scope.dialogues) return rows;
+  const groups=new Map();
+  for (const item of rows) {
+    if (item.dialogue==null) continue;
+    const previous=groups.get(item.dialogue);
+    if (!previous || (previous.folder!=="INBOX" && item.folder==="INBOX")) groups.set(item.dialogue,item);
+  }
+  return [...groups.values()];
 }
 
 let bulkBusy=false;
@@ -444,7 +469,7 @@ function updateList() {
     const rows = app.scope.drafts ? app.drafts : filtered();
     $("#message-count").textContent = rows.length;
     bulkTools(rows);
-    return views.messages(list,{app,rows,messageKey:key,shortDate,senderName,preview,openLetter,compose,threads:listFilter.threads,selectedRows,toggle:item=>{
+    return views.messages(list,{app,rows,messageKey:key,shortDate,senderName,preview,openLetter,compose,threads:listFilter.threads && !app.scope.dialogues,selectedRows,toggle:item=>{
       const k=key(item);if(selectedRows.has(k))selectedRows.delete(k);else selectedRows.add(k);updateList();
     }});
   }
@@ -516,15 +541,20 @@ async function syncMessages(older = false, catalog = true, background = false) {
   if (app.syncing) return;
   app.syncing = true;
   const generation = app.generation;
-  status("Обновляю почту…");
+  status("Почта обновляется…");
   try {
     const response = await request("sync",{...(background ? {} : parameters()),older,catalog});
     if (response.state) applyData(response.state);
     for (const [address,count] of Object.entries(response.newCounts || {})) {
-      if (count && preferences.notifications?.[address] && window.Notification?.permission === "granted") new Notification("xMail — "+address,{body:"Новых непрочитанных писем: "+count});
+      if (count && preferences.inAppAlerts?.[address]!==false)
+        notices.add("inbox","Новых непрочитанных писем: "+count,address,preferences.notifications?.[address]);
+    }
+    for (const message of response.errors || []) {
+      const account=app.data.accounts.find(a=>message.startsWith(a.address+": "));
+      notices.add("sync",account ? message.slice(account.address.length+2) : message,account?.address);
     }
     const sameScope = generation === app.generation &&
-      (!background || !(app.scope.folder || app.scope.sent || app.address || app.scope.category || app.scope.queue || app.scope.drafts || app.query));
+      (!background || !(app.scope.dialogues || app.scope.folder || app.scope.sent || app.scope.spam || app.address || app.scope.category || app.scope.queue || app.scope.drafts || app.query));
     if (sameScope) {
       app.rows = response.items;
       app.hasOlder = response.more;
@@ -536,14 +566,39 @@ async function syncMessages(older = false, catalog = true, background = false) {
       updateList();
     }
     status(response.errors?.[0] || "Почта обновлена");
-  } catch (error) { status(error.message); }
+  } catch (error) { status(error.message);notices.add("sync",error.message); }
   finally { app.syncing = false; }
 }
 
+function tabDetail(tab) {
+  const item = tab.item;
+  return item ? [item.sender,item.address,longDate(item.date)].join(" — ") : "";
+}
+function pickTab() {
+  showPalette("Найти вкладку по теме, отправителю или ящику",query=>[["Открытые вкладки",
+    app.tabs.map(tab=>({
+      label:(tab.key===app.active ? "✓ " : "")+(tab.name || "Без темы"),
+      detail:tabDetail(tab),run:()=>activate(tab.key),tabChoice:true
+    })).filter(choice=>matches(choice.label+" "+choice.detail,query))
+  ]]);
+}
+function revealTab() {
+  const strip = $("#tabs");
+  const active = strip.querySelector('[aria-selected="true"]');
+  if (!active || strip.querySelector(".tab-dragging")) return;
+  const left = active.offsetLeft, right = left+active.offsetWidth;
+  if (left<strip.scrollLeft) strip.scrollTo({left,behavior:"instant"});
+  else if (right>strip.scrollLeft+strip.clientWidth) strip.scrollTo({left:right-strip.clientWidth,behavior:"instant"});
+}
 function renderTabs() {
   const strip = $("#tabs");
   $("#calendar").setAttribute("aria-pressed",String(app.active==="calendar"));
-  if (views) return views.tabs(strip,{app,activate,closeTab});
+  $("#tab-picker").hidden = app.tabs.length<2;
+  if (views) {
+    views.tabs(strip,{app,activate,closeTab,tabDetail});
+    revealTab();
+    return;
+  }
   strip.replaceChildren();
   for (const tab of app.tabs) {
     const shell = node("div","tab");
@@ -603,7 +658,7 @@ async function closeTab(tabKey) {
 async function preview(item, mobile = true) {
   app.selected = key(item);
 
-  app.preview = {item,loading:true};
+  app.preview = {item,loading:true,showConversation:!!app.scope.dialogues};
   activate("inbox");
   app.mobileReading = mobile;
   applyView();
@@ -615,9 +670,10 @@ async function openLetter(item) {
   const tabKey = key(item);
   const existing = app.tabs.find(tab => tab.key === tabKey);
   if (existing) {
+    if(app.scope.dialogues) existing.showConversation=true;
     return activate(tabKey);
   }
-  const tab = {key:tabKey,name:item.subject,type:"mail",item,loading:true};
+  const tab = {key:tabKey,name:item.subject,type:"mail",item,loading:true,showConversation:!!app.scope.dialogues};
   app.tabs.push(tab);
   activate(tabKey);
   await loadLetter(tab);
@@ -640,7 +696,7 @@ function renderReader() {
 function renderTab(reader,tab) {
   const view = tab.type === "mail" ? tab : app.preview;
   if (views && (tab.type === "calendar" || tab.type === "settings" || tab.type === "draft" || !view || view.loading || view.error)) views.clear(reader);
-  if (tab.type === "calendar") return calendarView(reader,{node,button,field,dialog,modal,download,status,confirmAction});
+  if (tab.type === "calendar") return calendarView(reader,{node,button,field,dialog,modal,download,status,confirmAction,openSource});
   if (tab.type === "settings") return showSettings(reader);
   if (tab.type === "draft") return drawEditor(reader,tab);
   if (!view) return reader.replaceChildren(node("p","empty","Выберите письмо"));
@@ -648,9 +704,32 @@ function renderTab(reader,tab) {
   drawLetter(reader,view);
 }
 
+function planEvent(view) {
+  scheduleMail(view,{node,button,field,dialog,modal,status,calendarTab});
+}
+
+function openSource(source) {
+  if (!app.data.accounts.some(account=>account.address===source.address)) {
+    status("Для просмотра письма подключите ящик "+source.address);
+    return;
+  }
+  openLetter(app.rows.find(item=>key(item)===key(source)) || {...source});
+}
+
 function drawLetter(reader,view) {
   if (views) return views.letter(reader,{
-    view,senderName,initial,longDate,respond,letterActions,letterAction,archiveLetter,downloadAttachment,fetchAttachment,
+    retryCopy:async item=>{
+      const result=await request("retry-sent-copy",{id:id(item)});
+      status(result.message);
+      await loadList();
+      const replacement=app.rows.find(row=>row.address===item.address && row.message_id===item.message_id && !row.localSent);
+      if(replacement && view.item===item) view.item=replacement;
+      view.threadRevision=(view.threadRevision || 0)+1;
+      renderReader();
+      return result.message;
+    },
+    readingTime:modules.enabled("reading"),
+    view,senderName,initial,longDate,respond,planEvent,letterActions,letterAction,archiveLetter,downloadAttachment,fetchAttachment,
     account:app.data.accounts.find(a=>a.address===view.item.address),
     openLetter,loadConversation,loadConversationLetter,startInlineReply,mountInlineReply,closeTab,activate,demo:app.data.demo,
   });
@@ -690,8 +769,9 @@ function drawLetter(reader,view) {
 }
 
 async function fetchAttachment(view,index) {
-  const response = await request("attachment",{id:id(view.item),index},true);
-  return response.blob();
+  const identity=id(view.item);
+  const load=async()=> (await request("attachment",{id:identity,index},true)).blob();
+  return modules.enabled("images") ? cachedImage([...identity,index],Math.min(48,app.data.cacheLimit),load) : load();
 }
 
 async function downloadAttachment(view,index,name) {
@@ -748,6 +828,7 @@ async function letterAction(view,action,fields = {}) {
 function letterActions(view) {
   showPalette("Действия с письмом", () => [["Действия",[
     {label:"Переслать",run:()=>respond(view,true)},
+    {label:"Создать событие из письма",run:()=>planEvent(view)},
     {label:view.item.unread ? "Отметить прочитанным" : "Отметить непрочитанным",run:() => letterAction(view,"seen",{read:view.item.unread})},
     {label:"Переместить в папку",run:() => showPalette("Выбрать папку",query => [["Папки",
       app.data.accounts.find(account => account.address === view.item.address).folders
@@ -806,6 +887,7 @@ function showPalette(placeholder,populate,initialText = "") {
       for (const choice of items) {
         const index = choices.push(choice) - 1;
         const row = button(choice.label,() => choose(index),"palette-choice");
+        if (choice.tabChoice) row.classList.add("tab-choice");
         if (choice.detail) row.append(node("small","",choice.detail));
         list.append(row);
       }
@@ -840,6 +922,7 @@ function commandPalette() {
     {label:"Обновить почту",detail:"F5",run:() => syncMessages()},
     {label:"Открыть входящие",run:() => changeScope({name:"Входящие",folder:"INBOX"})},
     {label:"Открыть отправленные",run:() => changeScope({name:"Отправленные",sent:true,address:""})},
+    {label:"Открыть спам всех ящиков",run:() => changeScope({name:"Спам",spam:true,address:""})},
     {label:"На ответ",run:() => changeScope({name:"На ответ",queue:true})},
     {label:"Открыть черновики",run:() => changeScope({name:"Черновики",drafts:true})},
   ];
@@ -1142,7 +1225,7 @@ function accountDialog(preferred = "", reconnect = null) {
   form.addEventListener("submit",async event => {
     event.preventDefault();
     submit.disabled = true;
-    submit.textContent = "Проверяю…";
+    submit.textContent = "Проверка подключения…";
     error.textContent = "";
     try {
       const endpoints = Object.fromEntries(Object.entries(hostInputs).map(([k,input])=>[k,k.endsWith("port") ? Number(input.value) : input.value.trim()]));
@@ -1223,7 +1306,7 @@ async function saveDraft(tab,forDelivery = false) {
   if (tab.key === app.active) status("Черновик сохранён на этом устройстве");
 }
 function queueSave(tab) {
-  status("Сохраняю черновик…");
+  status("Черновик сохраняется…");
   clearTimeout(tab.saveTimer);
   tab.saveTimer = setTimeout(() => saveDraft(tab).catch(error => status(error.message)),700);
 }
@@ -1362,7 +1445,7 @@ function drawEditor(reader,tab,inline=false) {
   });
   async function deliver(){
     if (tab.sendPending) return;
-    send.disabled = true;feedback.textContent = "Отправляю письмо…";
+    send.disabled = true;feedback.textContent = "Письмо отправляется…";
     form.inert = true;
     const signature = preferences.signatures?.[sender.value] || "";
     const outgoing = {...tab.draft,body:tab.draft.body+(signature ? "\n\n"+signature : "")};
@@ -1382,18 +1465,20 @@ function drawEditor(reader,tab,inline=false) {
         if (!proceed) {feedback.textContent="Отправка отменена. Черновик сохранён.";status(feedback.textContent);return;}
       }
       const response = await request("send",{key:tab.draftId,draft:outgoing});
-      if (tab.inlineView) {
-        tab.inlineView.threadRevision=(tab.inlineView.threadRevision || 0)+1;
-        tab.inlineView.threadRefresh=!app.data.demo;
+      notices.add("sent",response.message,sender.value);
+      for(const target of new Set([tab.inlineView,app.preview,...app.tabs.filter(t=>t.type==="mail")])) {
+        if(target?.item?.address!==outgoing.address) continue;
+        target.threadRevision=(target.threadRevision || 0)+1;
+        target.threadRefresh=false;
       }
       const saved = new Set(stored("contacts",[]));
       for (const value of [recipient.value,cc.value,bcc.value]) for(const address of value.match(/[\w.+%-]+@[\w.-]+\.[a-z]{2,}/gi) || []) saved.add(address);
-      persist("contacts",[...saved].slice(-1500));
+      try { persist("contacts",[...saved].slice(-1500)); } catch { /* SMTP already accepted the message. */ }
       tab.type = "";
       await closeTab(tab.key);
       status(response.message);
       await loadList();
-    } catch (error) { feedback.textContent = error.message; }
+    } catch (error) { feedback.textContent = error.message;notices.add("draft",error.message,sender.value); }
     finally {
       tab.sendPending = false;send.disabled = false;form.inert=false;
       if (!form.isConnected && (app.active===tab.key || tab.inlineView?.inlineDraft===tab) && tab.type==="draft") { const message=feedback.textContent;renderReader();status(message); }
@@ -1418,8 +1503,11 @@ function showSettings(reader) {
   const article = node("article","settings");
   const nav = node("nav","settings-nav");
   nav.setAttribute("aria-label","Разделы настроек");
-  const sections = [["general","Основные"],["appearance","Внешний вид"],["accounts","Почтовые ящики"],["rules","Правила сортировки"],["advanced","Хранилище"]];
+  const sections = [["general","Основные"],["appearance","Внешний вид"],["accounts","Почтовые ящики"],["rules","Правила сортировки"],["advanced","Хранилище"],["extensions","Расширения"]];
   const symbols = {general:"settings",appearance:"settings",accounts:"mail",advanced:"folder",rules:"tag"};
+  symbols.extensions="extensions";
+  sections.splice(3,0,["notifications","Уведомления"]);
+  symbols.notifications="bell";
   const search = newInput();
   search.type = "search";
   search.placeholder = "Поиск в настройках";
@@ -1441,7 +1529,9 @@ function showSettings(reader) {
       ["general","Основные","плотность список папки панель чтения тема светлая темная"],
       ["appearance","Внешний вид","палитра цвет шрифт текст компоновка дизайн импорт экспорт css"],
       ["accounts","Почтовые ящики","подключить отключить gmail яндекс mail пароль"],
-      ["advanced","Хранилище","кэш лимит очистить"],["rules","Правила сортировки","теги категории тема отправитель слова импорт экспорт"],
+      ["advanced","Хранилище","кэш лимит очистить изображения"],["rules","Правила сортировки","теги категории тема отправитель слова импорт экспорт"],
+      ["extensions","Расширения","плагины модули переписки напоминания чтение"],
+      ["notifications","Уведомления","оповещения windows виндовс системные баннеры фон"],
     ];
     for (const [section,title,keywords] of index) {
       if (!(title+" "+keywords).toLocaleLowerCase("ru").includes(query)) continue;
@@ -1457,6 +1547,42 @@ function showSettings(reader) {
   nav.prepend(node("h2","","Настройки"));
   content.append(node("h2","",sections.find(([key]) => key === settingsSection)?.[1] || "Настройки"));
   reader.replaceChildren(article);
+  if(settingsSection==="extensions") return modules.render(content,{node,glyph});
+  if(settingsSection==="notifications"){
+    const feedback=node("p","dialog-note");
+    feedback.setAttribute("role","status");
+    const controls=node("div","controls");
+    const test=button("Проверить уведомление",async()=>{
+      try {
+        if(await window.Notification?.requestPermission()!=="granted"){
+          feedback.textContent="Показ уведомлений запрещён. Проверьте разрешения системы.";
+          return;
+        }
+        const notice=new Notification("xMail",{body:"Проверка уведомлений о новых письмах",tag:"xmail-test"});
+        feedback.textContent="Запрос передан системе. Если баннер не появился, проверьте режим «Не беспокоить».";
+        notice.onerror=()=>{feedback.textContent="Не удалось показать уведомление. Проверьте параметры системы.";};
+      } catch { feedback.textContent="Системные уведомления недоступны."; }
+    },"button","bell");
+    controls.append(test);
+    if(window.multipostDesktop?.notificationSettings) controls.append(button("Параметры Windows",async()=>{
+      try{await window.multipostDesktop.notificationSettings();}
+      catch{feedback.textContent="Откройте «Параметры → Система → Уведомления» в Windows.";}
+    }));
+    const interval=node("select","chip");
+    for(const n of [0,1,3,5,15,30]) interval.append(option(n,n ? n+" мин" : "Вручную"));
+    interval.value=preferences.refreshMinutes ?? 3;
+    interval.onchange=()=>{preferences.refreshMinutes=Number(interval.value);saveView();scheduleUpdates();};
+    content.append(node("h3","","Новые письма"),node("p","dialog-note","Баннеры Windows появляются при обновлении входящих, когда xMail свёрнут или другое окно активно. После выхода из приложения проверка почты прекращается."),
+      field("Проверять почту",interval),controls,feedback);
+    for(const account of app.data.accounts){
+      const row=node("div","notice-account");
+      row.append(node("strong","",account.address));
+      notificationOptions(row,account.address);
+      content.append(row);
+    }
+    if(!app.data.accounts.length) content.append(button("Подключить ящик",()=>accountDialog()));
+    return;
+  }
   if (settingsSection === "accounts") {
     content.append(node("h3","","Сервисы в боковой панели"));
     for (const provider of new Set([...app.data.providers,...app.data.accounts.map(account=>account.provider),...hiddenServices])) {
@@ -1478,14 +1604,10 @@ function showSettings(reader) {
       identity.append(node("small","","Непрочитанных среди загруженных входящих: "+(account.unread || 0)));
       identity.append(node("small","",account.sync?.lastSuccess ? "Обновлён "+new Date(account.sync.lastSuccess*1000).toLocaleString("ru") : "Синхронизации ещё не было"));
       if (account.sync?.error) identity.append(node("small","dialog-error",account.sync.error));
-      const alerts = newInput(); alerts.type = "checkbox"; alerts.checked = !!preferences.notifications?.[account.address];
-      alerts.onchange = async () => {
-        if (alerts.checked && await window.Notification?.requestPermission() !== "granted") { alerts.checked=false;status("Уведомления отключены в системе"); }
-        preferences.notifications ??= {}; preferences.notifications[account.address]=alerts.checked;saveView();
-      };
+      notificationOptions(identity,account.address);
       const signature = node("textarea"); signature.rows=2;signature.value=preferences.signatures?.[account.address] || "";
       signature.oninput=()=>{preferences.signatures ??= {};preferences.signatures[account.address]=signature.value;saveView();};
-      identity.append(field("Уведомления о новых письмах",alerts),field("Подпись при отправке",signature));
+      identity.append(field("Подпись при отправке",signature));
       identity.append(button("Переименовать",()=>renameAccount(account)),button("Фильтры",()=>accountRules(account.address)));
       if(!app.data.demo) identity.append(button("Обновить пароль",()=>accountDialog(account.provider,account)));
       row.append(identity,button("Отключить",() => confirmAction("Отключить ящик?",
@@ -1538,6 +1660,12 @@ function showSettings(reader) {
       catch(error){status(error.message);}
     }));
     content.append(node("h3","","Локальные данные"));
+    const images=newInput();images.type="checkbox";images.checked=modules.enabled("images");
+    const imageSize=node("small","mail-meta");
+    const refreshSize=async()=>{imageSize.textContent="Кэш изображений: "+((await imageBytes())/1048576).toFixed(2)+" МБ из "+Math.min(48,app.data.cacheLimit)+" МБ. Хранится отдельно от писем.";};
+    images.onchange=async()=>{await modules.toggle("images",images.checked);refreshSize();};
+    content.append(field("Сохранять изображения вложений для повторного просмотра",images),imageSize,button("Очистить изображения",()=>clearImages().then(refreshSize)));
+    refreshSize();
     const size = node("div","settings-row");
     size.append(node("span","","Размер кэша"),node("span","mail-meta",(app.data.cacheSize / 1048576).toFixed(2) + " МБ"));
     const limit = newInput(app.data.cacheLimit);limit.type = "number";limit.min = "1";limit.max = "32768";
@@ -1592,8 +1720,31 @@ function showSettings(reader) {
   content.append(node("h3","","По отправителю"),rows,actions);
 }
 
+function notificationOptions(host,address){
+  const alerts=newInput();alerts.type="checkbox";alerts.checked=!!preferences.notifications?.[address];
+  const inApp=newInput();inApp.type="checkbox";inApp.checked=preferences.inAppAlerts?.[address]!==false;
+  alerts.disabled=!inApp.checked;
+  inApp.onchange=()=>{
+    preferences.inAppAlerts ??= {};
+    preferences.inAppAlerts[address]=inApp.checked;
+    alerts.disabled=!inApp.checked;
+    saveView();
+  };
+  alerts.onchange=async()=>{
+    if(alerts.checked && await window.Notification?.requestPermission()!=="granted"){
+      alerts.checked=false;status("Уведомления отключены в системе");
+    }
+    preferences.notifications ??= {};
+    preferences.notifications[address]=alerts.checked;
+    saveView();
+  };
+  host.append(field("В xMail",inApp),field("Баннеры Windows",alerts));
+}
+
 async function disconnectAccount(address) {
   const data = await request("disconnect",{address});
+  notices.remove(address);
+  await clearImages();
   if (app.address === address) app.address = "";
   if (app.scope.address === address) app.scope = {name:"Входящие"};
   if (app.preview?.item.address === address) app.preview = app.selected = null;
@@ -1607,6 +1758,7 @@ async function disconnectAccount(address) {
 async function updateCache(limit) {
   try {
     applyData(await request("cache",{limit}));
+    await clearImages();
     if (limit === null) app.preview = app.selected = null;
     renderReader();
     await loadList();
@@ -1639,6 +1791,8 @@ function connectSplitter(selector,preference) {
 
 export function startWorkspace(renderer) {
 views = renderer;
+$("#tab-picker").onclick = pickTab;
+new ResizeObserver(revealTab).observe($("#tabs"));
 installTabMotion($("#tabs"),{
   tabs:()=>app.tabs.map(tab=>tab.key),
   reorder:(from,to)=>{
@@ -1658,12 +1812,22 @@ $("#tabs").addEventListener("wheel",event => {
 },{passive:false});
 modal = $("#overlay");
 modalBody = $("#dialog-content");
+notices=createNotices({node,button,modal,dialog,stored,persist,settings:()=>settingsTab("notifications"),open:({kind,address,date})=>{
+  if(kind==="calendar") {focusDate(date);return calendarTab();}
+  if(kind==="sync") return connectionStatus();
+  if(kind==="draft") return changeScope({name:"Черновики",drafts:true,address:""});
+  if(kind==="sent") return changeScope({name:"Отправленные",sent:true,address});
+  return changeScope({name:"Входящие",address});
+}});
+watchCalendar((text,date)=>notices.add("calendar",text,"",true,date),()=>modules.enabled("reminders"));
 document.querySelectorAll("[data-icon]").forEach(element => element.append(glyph(element.dataset.icon).firstElementChild));
 modal.addEventListener("click",event => {
   if (event.target === modal) modal.close();
 });
 $("#command-trigger").onclick = commandPalette;
 $("#calendar").onclick = calendarTab;
+$("#threads").onclick=()=>changeScope({name:"Переписки",dialogues:true,address:app.address});
+$("#extensions").onclick=()=>settingsTab("extensions");
 $("#sync-state").onclick = ()=>app.data && connectionStatus();
 $("#demo-scenarios").onclick = ()=>app.data?.demo && demoScenarios();
 $("#message-list").addEventListener("keydown",event=>{

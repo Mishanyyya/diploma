@@ -8,3 +8,4 @@ frontend/node_modules/
 server/target/
 desktop/node_modules/
 google-oauth.json
+releases/

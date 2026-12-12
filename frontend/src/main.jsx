@@ -36,15 +36,21 @@ function Workspace() {
         <div className="body">
           <aside className="rail" aria-label="Инструменты">
             <button className="icon-btn active" id="nav-toggle" title="Папки" aria-label="Папки" data-icon="mail"></button>
+            <button className="icon-btn" id="threads" title="Переписки" aria-label="Переписки" data-icon="threads"/>
             <button className="icon-btn" id="calendar" title="Календарь" aria-label="Календарь" aria-pressed="false" data-icon="calendar"></button>
             <button className="icon-btn" id="sync" title="Обновить письма" aria-label="Обновить письма" data-icon="refresh"></button>
             <span className="rail-spacer"></span>
+            <button className="icon-btn" id="extensions" title="Расширения" aria-label="Расширения" data-icon="extensions"/>
+            <button type="button" className="icon-btn" id="notices" data-icon="bell" aria-label="Уведомления"/>
             <button className="icon-btn" id="settings" title="Настройки" aria-label="Настройки" data-icon="settings"></button>
           </aside>
           <aside className="sidebar" id="sidebar" aria-label="Ящики и папки"></aside>
           <div className="splitter" id="nav-split" aria-hidden="true"></div>
           <main className="workspace">
-            <div className="tabs" id="tabs" role="tablist" aria-label="Вкладки рабочего пространства"></div>
+            <div className="tab-bar">
+              <div className="tabs" id="tabs" role="tablist" aria-label="Вкладки рабочего пространства"></div>
+              <button type="button" id="tab-picker" title="Открытые вкладки" aria-label="Открытые вкладки" data-icon="chevron" hidden></button>
+            </div>
             <div className="panes">
               <section className="message-pane" aria-label="Список писем">
                 <div className="pane-header">
@@ -70,6 +76,7 @@ function Workspace() {
               <section className="reader" id="reader" aria-label="Панель чтения" tabIndex="-1"></section>
             </div>
           </main>
+          <button type="button" id="notice-toast" aria-live="polite" hidden/>
         </div>
         <footer className="statusbar"><button id="demo-scenarios" type="button" hidden>Сценарии демо</button><span id="status" role="status"></span><span id="status-action"></span><button type="button" id="sync-state" className="local-state"><span className="status-dot"></span><span id="mode-label">Состояние ящиков</span></button></footer>
       </div>

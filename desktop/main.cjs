@@ -5,6 +5,7 @@ const { existsSync, statSync } = require("node:fs");
 const { createInterface } = require("node:readline");
 
 const root = join(__dirname, "..");
+if (process.platform === "win32") app.setAppUserModelId(process.execPath);
 const demo = process.argv.includes("--demo");
 const port = demo ? 8794 : 8793;
 const url = `http://127.0.0.1:${port}/`;
@@ -87,6 +88,12 @@ async function start() {
   });
   await window.loadURL(url + "?desktop=1&build=" + interfaceVersion);
 }
+
+ipcMain.handle("notification-settings", event => {
+  if (process.platform !== "win32" || event.senderFrame !== event.sender.mainFrame ||
+      new URL(event.senderFrame.url).origin !== new URL(url).origin) return;
+  return shell.openExternal("ms-settings:notifications");
+});
 
 ipcMain.handle("system-accent", event => {
   if (new URL(event.senderFrame.url).origin !== new URL(url).origin) return null;

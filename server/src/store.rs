@@ -242,13 +242,17 @@ impl Store {
         let mut db = self.db()?;
         let tx = db.transaction()?;
         tx.execute(
-            "DELETE FROM messages WHERE address=? AND folder=? AND version<>?",
+            "DELETE FROM messages WHERE address=? AND folder=? AND version<>? AND uid>0",
             params![address, folder, version],
         )?;
         {
             let mut put = tx.prepare("INSERT INTO messages(address,folder,version,uid,date,header) VALUES(?,?,?,?,?,?)
                 ON CONFLICT(address,folder,version,uid) DO UPDATE SET date=excluded.date,header=excluded.header")?;
             for item in items {
+                if !text(item,"message_id").is_empty() && folder!="" {
+                    tx.execute("DELETE FROM messages WHERE address=? AND folder=? AND uid<0 AND json_extract(header,'$.message_id')=?",
+                        params![address,folder,text(item,"message_id")])?;
+                }
                 put.execute(params![
                     address,
                     folder,
@@ -360,6 +364,21 @@ impl Store {
         let db = self.db()?;
         let mut query = db.prepare("SELECT address,message_id FROM reply_queue")?;
         Ok(query.query_map([],|r|Ok((r.get(0)?,r.get(1)?)))?.collect::<rusqlite::Result<_>>()?)
+    }
+
+    // IMAP UIDs are positive. Negative IDs keep unconfirmed sent copies separate.
+    pub fn local_sent(&self, mut item: Value, raw: &[u8]) -> Result<()> {
+        let mut db=self.db()?;
+        let tx=db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        // Keep the synthetic ID exact across JSON and JavaScript.
+        let uid=-1-((uuid::Uuid::new_v4().as_u128() as i64) & ((1_i64<<52)-1));
+        item["uid"]=json!(uid);
+        item["version"]=json!(0);
+        item["localSent"]=json!(true);
+        tx.execute("INSERT INTO messages(address,folder,version,uid,date,header,raw) VALUES(?,?,0,?,?,?,?)",
+            params![text(&item,"address"),text(&item,"folder"),uid,item["date"].as_i64().unwrap_or_else(now),item.to_string(),raw])?;
+        tx.commit()?;
+        Ok(())
     }
 
     pub fn demo_sent(&self, mut item: Value, raw: &[u8]) -> Result<()> {
@@ -575,7 +594,7 @@ impl Store {
     }
 
     pub fn cache_size(&self) -> Result<i64> {
-        Ok(self.db()?.query_row("SELECT COALESCE(SUM(LENGTH(CAST(header AS BLOB))+COALESCE(LENGTH(raw),0)),0) FROM messages",
+        Ok(self.db()?.query_row("SELECT COALESCE(SUM(LENGTH(CAST(header AS BLOB))+COALESCE(LENGTH(raw),0)),0) FROM messages WHERE uid>0",
                                 [],|row| row.get(0))?)
     }
 
@@ -588,7 +607,7 @@ impl Store {
             self.set("cache_limit_mb", &json!(limit))?;
             self.enforce_limit(limit * 1048576)?;
         } else {
-            self.db()?.execute("DELETE FROM messages", [])?;
+            self.db()?.execute("DELETE FROM messages WHERE uid>0", [])?;
         }
         self.db()?
             .execute_batch("PRAGMA wal_checkpoint(TRUNCATE); VACUUM;")?;
@@ -604,11 +623,11 @@ impl Store {
         let tx = db.transaction()?;
         for (query, command) in [
             (
-                "SELECT rowid,LENGTH(raw) FROM messages WHERE raw IS NOT NULL ORDER BY access",
+                "SELECT rowid,LENGTH(raw) FROM messages WHERE uid>0 AND raw IS NOT NULL ORDER BY access",
                 "UPDATE messages SET raw=NULL WHERE rowid=?",
             ),
             (
-                "SELECT rowid,LENGTH(CAST(header AS BLOB)) FROM messages ORDER BY date,uid",
+                "SELECT rowid,LENGTH(CAST(header AS BLOB)) FROM messages WHERE uid>0 ORDER BY date,uid",
                 "DELETE FROM messages WHERE rowid=?",
             ),
         ] {

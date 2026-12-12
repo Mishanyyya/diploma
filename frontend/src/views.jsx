@@ -41,7 +41,14 @@ function TreeAction({ icon, label, name, onClick }) {
   </button>;
 }
 
-function Branch({ name, symbol, nodeKey, className, initiallyOpen, children, hooks, color,account }) {
+function providerCode(account) {
+  const domain = account.address.split("@").pop().split(".")[0].toLowerCase();
+  return ({"Яндекс.Почта":"YDX",Gmail:"GM","Mail.ru":"MR"})[account.provider]
+    || ({outlook:"OUT",hotmail:"HOT",icloud:"IC",yahoo:"YH"})[domain]
+    || domain.slice(0,3).toUpperCase() || "IM";
+}
+
+function Branch({ name, symbol, nodeKey, className, initiallyOpen, children, hooks, account }) {
   const ref = useRef(null);
   const animation = useRef(null);
   const finishTimer = useRef(null);
@@ -82,11 +89,13 @@ function Branch({ name, symbol, nodeKey, className, initiallyOpen, children, hoo
   }
   return <details ref={ref} className={className} open={hooks.expanded[nodeKey] ?? initiallyOpen}
     data-expanded={hooks.expanded[nodeKey] ?? initiallyOpen}>
-    <summary className="tree-line" title={account?.address || name} onClick={toggle} onContextMenu={account || className === "tree-provider" ? event=>{
+    <summary className="tree-line" title={account ? account.provider+" — "+account.address : name} onClick={toggle} onContextMenu={account ? event=>{
       event.preventDefault();
-      if(account)hooks.accountMenu(account);else hooks.serviceMenu(name);
+      hooks.accountMenu(account);
     } : undefined}>
-      <Icon name="chevron" className="caret" />{symbol === "user" ? <SenderAvatar sender={account?.address || name}/> : <Icon name={symbol} className={color} />}<span>{name}</span>
+      <Icon name="chevron" className="caret" />
+      {account ? <small className="provider-code" aria-label={account.provider}>[{providerCode(account)}]</small> : <Icon name={symbol}/>}
+      <span>{name}</span>
       {account && <small className="account-count" title={account.sync?.error || ("Непрочитанных среди загруженных: "+account.unread)}>{account.sync?.error ? "⚠" : account.unread || ""}</small>}
     </summary>
     <div className="tree-children">{children}</div>
@@ -121,6 +130,9 @@ function FolderRows({ nodes, account, prefix = [], hooks }) {
       pin: ["folder", [account.address, folder.name]], hooks,
       open: () => hooks.changeScope({ name, address: account.address, folder: folder.name }),
     };
+    if (!prefix.length && /^\[(gmail|google mail)\]$/i.test(part) && children.size) {
+      return <FolderRows key={identifier} nodes={children} account={account} prefix={path} hooks={hooks}/>;
+    }
     if (children.size) {
       return <Branch key={identifier} name={name} symbol={props?.icon || "folder"} nodeKey={identifier}
         className="folder-group" initiallyOpen={false} hooks={hooks}>
@@ -143,11 +155,11 @@ function Sidebar(hooks) {
     return folder ? [{address,folder}] : [];
   });
   const pinnedCategories = new Set(app.data.pinned.filter(([kind])=>kind==="category").map(([,value])=>value));
-  const showingMail=app.active==="inbox";
+  const showingMail=app.active==="inbox" && !scope.dialogues;
   const categories=[...app.data.categories].sort((a,b)=>Number(pinnedCategories.has(b))-Number(pinnedCategories.has(a)));
   return <>
     <Section title="Почта">
-      <TreeLine name="Входящие" icon="inbox" selected={showingMail && (!scope.folder || scope.folder==="INBOX") && !scope.sent && !scope.queue && !scope.category && !scope.drafts}
+      <TreeLine name="Входящие" icon="inbox" selected={showingMail && (!scope.folder || scope.folder==="INBOX") && !scope.sent && !scope.spam && !scope.queue && !scope.category && !scope.drafts}
         open={() => changeScope({ name: "Входящие" })} />
       <TreeLine name="Отправленные" icon="send" selected={showingMail && !!scope.sent}
         open={()=>changeScope({name:"Отправленные",sent:true,address:""})}/>
@@ -155,6 +167,8 @@ function Sidebar(hooks) {
         open={() => changeScope({ name: "На ответ", queue:true,address:"" })} />
       <TreeLine name="Черновики" icon="file" selected={showingMail && !!scope.drafts}
         open={() => changeScope({ name: "Черновики", drafts: true })} />
+      <TreeLine name="Спам" icon="spam" selected={showingMail && !!scope.spam}
+        open={()=>changeScope({name:"Спам",spam:true,address:""})}/>
       {pinnedFolders.map(({address,folder})=><TreeLine key={address+folder.name} name={folder.label} icon="pin"
         selected={showingMail && scope.address===address && scope.folder===folder.name} pin={["folder",[address,folder.name]]} hooks={hooks}
         open={()=>changeScope({name:folder.label,address,folder:folder.name})}/>)}
@@ -172,19 +186,15 @@ function Sidebar(hooks) {
       </Branch>
     </Section>
     <Section title="Ящики" action={<button className="add-mailbox" type="button" aria-label="Подключить ящик" title="Подключить ящик" onClick={()=>hooks.accountDialog()}><Icon name="plus"/></button>}>
-      {[...new Set(accounts.map(a=>a.provider))].filter(provider=>!hooks.hiddenServices.has(provider)).map(provider=>
-        <Branch key={provider} name={provider} symbol="mail" nodeKey={"service:"+provider} className="tree-provider"
-          color={{"Mail.ru":"mail-color","Яндекс.Почта":"yandex-color",Gmail:"google-color"}[provider]} initiallyOpen hooks={hooks}>
-          {accounts.filter(a=>a.provider===provider).map(account=><div key={account.address} className="tree-entry account-entry">
-            <Branch account={account} name={account.label || account.address} symbol="user"
+      {accounts.filter(account=>!hooks.hiddenServices.has(account.provider)).map(account=><div key={account.address} className="tree-entry account-entry">
+            <Branch account={account} name={account.label || account.address}
               nodeKey={"account:" + account.address} className="tree-account" initiallyOpen={app.address===account.address} hooks={hooks}>
-              <TreeLine name="Открыть ящик" icon="inbox" selected={showingMail && app.address===account.address && !scope.folder && !scope.sent && !scope.queue && !scope.drafts}
-                open={()=>hooks.selectAccount(account.address)}/>
+              {!account.folders.some(folder=>folder.name==="INBOX") && <TreeLine name="Открыть ящик" icon="inbox"
+                open={()=>hooks.selectAccount(account.address)}/>}
               <FolderRows nodes={folderNodes(account)} account={account} hooks={hooks} />
             </Branch>
             <TreeAction icon="pencil" label="Переименовать ящик" name={account.label || account.address} onClick={()=>hooks.renameAccount(account)}/>
           </div>)}
-        </Branch>)}
       {!accounts.length && <TreeLine name="Подключить ящик" icon="plus" open={()=>hooks.accountDialog()}/>}
       {accounts.some(a=>hooks.hiddenServices.has(a.provider)) && <TreeLine name="Скрытые ящики" icon="settings" open={hooks.accountSettings}/>}
     </Section>
@@ -192,6 +202,7 @@ function Sidebar(hooks) {
 }
 
 function Messages({ app, rows, messageKey, shortDate, senderName, preview, openLetter, compose, threads,selectedRows,toggle }) {
+  if (!rows.length && app.scope.dialogues && !app.query) return <p className="empty">Среди выбранных писем нет переписок из двух и более сообщений.</p>;
   if (!rows.length) return <p className="empty">{app.query ? "Ничего не найдено. Измените запрос, ящик или папку." : app.scope.drafts ? "Черновиков пока нет." : app.scope.queue ? "Здесь появятся письма, которые вы отметите «На ответ»." : app.scope.category ? "Среди загруженных писем нет совпадений. Проверьте ящик и слова в теме письма." : "В этой папке нет писем с выбранными фильтрами."}</p>;
   if (app.scope.drafts) return rows.map(([id, draft]) =>
     <button key={id} type="button" className="message-row" onClick={() => compose(draft,id)}>
@@ -228,10 +239,11 @@ function Messages({ app, rows, messageKey, shortDate, senderName, preview, openL
   return [...groups].map(([k,items])=>items.length===1 ? row(items[0]) : <details key={k} className="thread-group"><summary>{items[0].subject} — {items.length}</summary>{items.map(row)}</details>);
 }
 
-function Tabs({ app, activate, closeTab }) {
+function Tabs({ app, activate, closeTab, tabDetail }) {
   return app.tabs.map(tab => <div key={tab.key} data-key={tab.key} className="tab" role="tab"
-    aria-selected={app.active === tab.key} tabIndex={-1}>
-    <button type="button" className="tab-name" title={tab.name} onClick={() => activate(tab.key)}><Icon name={({inbox:"inbox",settings:"settings",calendar:"calendar"})[tab.key] || "mail"}/><span>{tab.name}</span></button>
+    aria-selected={app.active === tab.key} tabIndex={-1}
+    onAuxClick={event=>{if(event.button===1 && tab.key!=="inbox") closeTab(tab.key);}}>
+    <button type="button" className="tab-name" title={[tab.name || "Без темы",tabDetail(tab)].filter(Boolean).join("\n")} onClick={() => activate(tab.key)}><Icon name={({inbox:"inbox",settings:"settings",calendar:"calendar"})[tab.key] || "mail"}/><span>{tab.name || "Без темы"}</span></button>
     {tab.key !== "inbox" && <button type="button" className="tab-close" aria-label={"Закрыть " + tab.name} onClick={() => closeTab(tab.key)}><Icon name="close" /></button>}
   </div>);
 }
@@ -244,7 +256,23 @@ function Attachments({ view, downloadAttachment }) {
 const conversationKey = item => JSON.stringify([item.address,item.folder,item.version,item.uid]);
 const senderAddress = sender => (sender.match(/<([^>]+)>/)?.[1] || sender).trim();
 
-function ConversationMessage({ item, selected, longDate, senderName, loadConversationLetter, startInlineReply, openLetter, fetchAttachment, downloadAttachment }) {
+function SentCopy({item,retryCopy}) {
+  const [busy,setBusy]=useState(false);
+  const [result,setResult]=useState("");
+  const [done,setDone]=useState(false);
+  if(!item.localSent) return null;
+  return <div className="sent-copy">
+    <span role="status">{result || "Письмо отправлено. В xMail хранится локальная копия."}</span>
+    {!done && <button type="button" className="button" disabled={busy} onClick={async()=>{
+      setBusy(true);
+      try {setResult(await retryCopy(item));setDone(true);}
+      catch(error){setResult("Копия осталась на устройстве. "+error.message);}
+      finally{setBusy(false);}
+    }}>{busy ? "Проверка копии…" : "Сохранить на сервере"}</button>}
+  </div>;
+}
+
+function ConversationMessage({ item, planEvent, retryCopy, selected, longDate, senderName, loadConversationLetter, startInlineReply, openLetter, fetchAttachment, downloadAttachment }) {
   const [expanded,setExpanded] = useState(Boolean(selected));
   const [letter,setLetter] = useState(null);
   const [error,setError] = useState("");
@@ -267,10 +295,12 @@ function ConversationMessage({ item, selected, longDate, senderName, loadConvers
     {expanded && <div className="conversation-message-body">
       {current ? <>
         <p className="conversation-addresses">{outgoing ? "От: " + item.address : "Кому: " + (item.recipient || item.address)}</p>
-        <MailBody view={current} fetchAttachment={fetchAttachment}/>
+        <SentCopy item={item} retryCopy={retryCopy}/>
+        <MailBody conversation view={current} fetchAttachment={fetchAttachment}/>
         <Attachments view={current} downloadAttachment={downloadAttachment}/>
         <div className="conversation-actions">
           <button type="button" className="button quiet" onClick={()=>startInlineReply(current)}><Icon name="reply"/>{outgoing ? "Продолжить переписку" : "Ответить здесь"}</button>
+          <button type="button" className="button quiet" onClick={()=>planEvent(current)}><Icon name="calendar"/>В календарь</button>
           {!selected && <button type="button" className="button quiet" onClick={()=>openLetter(item)}>Открыть во вкладке</button>}
         </div>
       </> : <p className="mail-meta" role="status">{error}</p>}
@@ -315,7 +345,7 @@ function Conversation({view,loadConversation,loadConversationLetter,startInlineR
   const selected=conversationKey(view.item);
   return <section className="conversation" aria-label="Переписка">
     <header className="conversation-header">
-      <p className="mail-meta" role="status">{error || (busy ? "Обновляю переписку…" : "Загружено писем: "+items.length)}</p>
+      <p className="mail-meta" role="status">{error || (busy ? "Переписка обновляется…" : "Загружено писем: "+items.length)}</p>
       {!demo && <button type="button" className="button quiet" disabled={busy} onClick={()=>refresh(true)}><Icon name="refresh"/>Обновить переписку</button>}
     </header>
     <ol className="conversation-list">{items.map(item=><ConversationMessage key={conversationKey(item)} item={item}
@@ -329,7 +359,9 @@ function Letter({ view, account, longDate, senderName, respond, letterActions, l
   const { item, data } = view;
   const [dialogue,setDialogue] = useState(Boolean(view.showConversation));
   return <article className="letter" key={item.uid}>
-    <div className="letter-context"><span><Icon name="inbox"/>{account?.label || "Почтовый ящик"}</span>{data.cached && <small>Локальная копия</small>}</div>
+    <div className="letter-context"><span><Icon name="inbox"/>{account?.label || "Почтовый ящик"}</span>{data.cached && <small>Локальная копия</small>}
+      {conversationProps.readingTime && data.body?.trim() && <small>Чтение ≈ {Math.ceil(data.body.trim().split(/\s+/).length/200)} мин</small>}
+    </div>
     <h2>{item.subject || "Без темы"}</h2>
     <div className="reading-modes" role="group" aria-label="Режим чтения">
       <button type="button" aria-pressed={!dialogue} onClick={()=>{view.showConversation=false;setDialogue(false);}}>Письмо</button>
@@ -347,8 +379,10 @@ function Letter({ view, account, longDate, senderName, respond, letterActions, l
       <button type="button" className="button quiet" onClick={() => respond(view, false)}><Icon name="reply" />Ответить</button>
       <button type="button" className="button quiet flag-action" aria-pressed={data.queued} onClick={() => letterAction(view,"queue",{flagged:!data.queued})}><Icon name="flag"/>{data.queued ? "На ответ" : "Пометить «На ответ»"}</button>
       <button type="button" className="button quiet" onClick={() => archiveLetter(view)}><Icon name="archive"/>В архив</button>
+      <button type="button" className="button quiet" onClick={()=>conversationProps.planEvent(view)}><Icon name="calendar"/>В календарь</button>
       <button type="button" className="button quiet" onClick={() => letterActions(view)}><Icon name="chevron" />Действия</button>
     </div>
+    <SentCopy key={conversationKey(item)} item={item} retryCopy={conversationProps.retryCopy}/>
     <MailBody key={JSON.stringify([item.address,item.folder,item.version,item.uid])} view={view} fetchAttachment={fetchAttachment}/>
     {data.tags?.length>0 && <p className="letter-tags" aria-label="Категории">{data.tags.map(tag=><span key={tag}><Icon name="tag"/>{tag}</span>)}</p>}
     <Attachments view={view} downloadAttachment={downloadAttachment}/>
